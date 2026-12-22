@@ -101,8 +101,8 @@ silver layer (Lab 3) to deal with.
    (`spark`, `dbutils.fs/secrets/widgets`, `%pip`, `%run`, Structured Streaming with `availableNow`);
    `04` only *tries* to set the state-store confs and prints a note when the platform manages them. The optional
    `azure-eventhubs-spark` connector (JVM access) needs a classic single-user cluster and is documentation only.
-   `00` needs outbound HTTPS to `archive.ics.uci.edu` (only when the Databricks dataset copy is not available) and
-   installs `openpyxl` with `%pip`.
+   `00` is pure `pandas` + `dbutils.fs` (no Spark session needed), needs outbound HTTPS to `archive.ics.uci.edu`
+   (only when the Databricks dataset copy is not available) and installs `openpyxl` with `%pip`.
 
 ## Step-by-step run (Databricks Repos, branch `lab2`)
 
@@ -112,7 +112,7 @@ also pays for the `%pip install`).
 | # | Notebook, widgets | What happens | Expect | Time |
 |---|-------------------|--------------|--------|------|
 | 0 | `00_generate_files` — run the first cells up to the **smoke test** | `%pip install openpyxl`, `%run ./config`, `check_storage()` | `[config] storage OK: abfss://unity-catalog@…/ochube` and a listing (initially only `_smoke_test`) — if it raises, fix the external location grants first | 1 min |
-| 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`, `parallelism=16`). First run only: the sources are downloaded and cached | `/databricks-datasets` CSV → parquet cache; ~230 files in `wave_01/` | verification cell lists `wave_01` with ~230 files; header of the sample file is the OLD one | 2–4 min (first run), 1 min after |
+| 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`). First run only: the sources are downloaded and cached | `/databricks-datasets` CSV → parquet cache; ~230 files in `wave_01/` | verification cell lists `wave_01` with ~230 files; header of the sample file is the OLD one | 2–4 min (first run), 1 min after |
 | 2 | `01_autoloader_ingest` — defaults (`trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true`) | schema `ochube_bronze` created (`ensure_schema`), table `orders_autoloader` created; 3 micro-batches (100/100/~30 files); rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
 | 3 | `00` `wave=2` → `01` | +~200 files, no schema change | 2 more batches, `files` per wave = ~230 / ~200, no restart | 1 + 2 min |
 | 4 | `00` `wave=3` → `01` | first batch fails with `UnknownFieldException`, the notebook restarts the query once | columns `Invoice`, `Price`, `Customer_ID` appear; for waves 1–2 they are NULL, for wave 3 `InvoiceNo`/`UnitPrice`/`CustomerID` are NULL. Rescue table: `rescued_Invoice` = rows of wave 3 | 1 + 3 min |
@@ -254,6 +254,7 @@ purpose in *file-notification* mode (lost notifications) and has no effect in li
 | `04` prints `note: spark.sql.shuffle.partitions cannot be set on this compute` | expected on serverless; state-store settings are platform-managed |
 | `ensure_schema` prints `MANAGED LOCATION not accepted` | the group lacks CREATE MANAGED STORAGE on the external location; schema is created in the catalog default storage — harmless for the lab |
 | `00` fails downloading from `archive.ics.uci.edu` | cluster has no outbound internet; upload the two UCI zips manually to `raw/online_retail/` (names `online_retail.zip`, `online_retail_ii.zip`) and rerun |
+| `00` fails with `TypeError: Object of type PlanMetrics is not JSON serializable` | you are on an older revision of `00` that used `spark.read.csv(...).toPandas()`; on serverless (Spark Connect) that call breaks — the current `00` is pure `pandas` + `dbutils.fs` and never touches Spark |
 | `00` slow on wave 3/4 | xlsx parsing of Online Retail II takes 3–5 min the first time; the parquet cache makes later waves fast |
 | `UnknownFieldException` and the run stops | expected in `addNewColumns`; rerun (notebook does it automatically, jobs via retry) |
 | second run ingests nothing | correct — files are tracked in the checkpoint; generate the next wave or use `02` |

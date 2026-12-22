@@ -139,6 +139,8 @@ class BatchStatsListener(StreamingQueryListener):
 
 
 # Re-registering on every notebook run would duplicate output; keep a single instance per SparkSession.
+# Serverless / Spark Connect: the listener is executed on the server side, so its print() output and the
+# in-memory `progress_rows` do not reach this notebook — the `recentProgress` cells below are the source of truth there.
 if "lab2_listener" not in globals():
     lab2_listener = BatchStatsListener()
     spark.streams.addListener(lab2_listener)

@@ -62,7 +62,6 @@ dbutils.widgets.text("raw_path", "raw/online_retail", "Raw cache path (relative 
 dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative to base)")
 dbutils.widgets.text("rows_per_file", "1500", "Max rows per file (days above are chunked)")
 dbutils.widgets.dropdown("wave", "1", ["1", "2", "3", "4", "5", "all"], "Wave to generate")
-dbutils.widgets.text("parallelism", "16", "Upload threads")
 dbutils.widgets.dropdown("reset_landing", "false", ["false", "true"], "Delete the whole landing folder first")
 dbutils.widgets.dropdown("reset_raw_cache", "false", ["false", "true"], "Re-download sources (ignore raw cache)")
 
@@ -71,7 +70,6 @@ raw_path = dbutils.widgets.get("raw_path").strip("/")
 landing_path = dbutils.widgets.get("landing_path").strip("/")
 rows_per_file = int(dbutils.widgets.get("rows_per_file"))
 wave_param = dbutils.widgets.get("wave")
-parallelism = int(dbutils.widgets.get("parallelism"))
 reset_landing = dbutils.widgets.get("reset_landing") == "true"
 reset_raw_cache = dbutils.widgets.get("reset_raw_cache") == "true"
 
@@ -126,7 +124,11 @@ SOURCES = {
 # MAGIC Order of preference per source: parquet cache in `raw/online_retail/parquet/<source>/` → `/databricks-datasets`
 # MAGIC CSV (Online Retail only) → UCI zip (cached in `raw/online_retail/` after the first download, parsed with
 # MAGIC `pandas` + `openpyxl`; the 525k-row xlsx sheet takes ~3–5 min to parse, which is exactly why the parquet cache exists).
-# MAGIC All files go through the driver's local disk (`/tmp`) and `dbutils.fs.cp`, because `pandas` cannot open `abfss://` directly.
+# MAGIC All files go through the notebook's local disk (`/tmp`) and `dbutils.fs.cp`, because `pandas` cannot open `abfss://` directly.
+# MAGIC
+# MAGIC **No Spark in this notebook** — only `pandas` + `dbutils.fs`. On serverless compute (Spark Connect)
+# MAGIC `spark.read.csv(...).toPandas()` fails with `TypeError: Object of type PlanMetrics is not JSON serializable`, and
+# MAGIC a Spark session is not needed for 45 MB of CSV anyway. The Databricks copy of the CSV is latin-1 encoded.
 
 # COMMAND ----------
 
@@ -134,7 +136,7 @@ import io
 import os
 import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+import shutil
 from datetime import datetime
 
 import pandas as pd
@@ -206,8 +208,10 @@ def load_source(source: str) -> pd.DataFrame:
         return pd.read_parquet(local_parquet)
 
     if cfg["dbfs_csv"] and fs_exists(cfg["dbfs_csv"]):
-        print(f"[{source}] reading {cfg['dbfs_csv']}")
-        pdf = spark.read.option("header", "true").csv(cfg["dbfs_csv"]).toPandas()
+        print(f"[{source}] copying {cfg['dbfs_csv']} to local disk and reading with pandas")
+        local_csv = f"{LOCAL}/{source}.csv"
+        dbutils.fs.cp(f"dbfs:{cfg['dbfs_csv']}", f"file:{local_csv}")
+        pdf = pd.read_csv(local_csv, encoding="ISO-8859-1", dtype=str, keep_default_na=False, na_values=[""])
     else:
         xlsx = download_uci_zip(source)
         print(f"[{source}] parsing {os.path.basename(xlsx)} sheet={cfg['sheet']!r} (several minutes) ...")
@@ -216,9 +220,13 @@ def load_source(source: str) -> pd.DataFrame:
         print(f"  parsed {len(pdf):,} rows in {(datetime.now() - started).total_seconds():.0f}s")
 
     pdf = normalize(pdf)
-    pdf.to_parquet(local_parquet, index=False)
-    dbutils.fs.cp(f"file:{local_parquet}", f"{parquet_dir}/data.parquet")
-    print(f"[{source}] {len(pdf):,} rows, {pdf['InvoiceDate'].min():%Y-%m-%d} … {pdf['InvoiceDate'].max():%Y-%m-%d}; parquet cached at {parquet_dir}")
+    try:
+        pdf.to_parquet(local_parquet, index=False)
+        dbutils.fs.cp(f"file:{local_parquet}", f"{parquet_dir}/data.parquet")
+        cache_note = f"parquet cached at {parquet_dir}"
+    except Exception as err:  # the cache is an optimisation only
+        cache_note = f"parquet cache NOT written ({str(err).splitlines()[0][:120]})"
+    print(f"[{source}] {len(pdf):,} rows, {pdf['InvoiceDate'].min():%Y-%m-%d} … {pdf['InvoiceDate'].max():%Y-%m-%d}; {cache_note}")
     return pdf
 
 # COMMAND ----------
@@ -278,7 +286,10 @@ def build_wave_files(pdf: pd.DataFrame, wave: int, cfg: dict, max_rows: int) -> 
 # MAGIC %md
 # MAGIC ## Generate and upload
 # MAGIC Each wave folder is removed and rewritten (idempotent per wave); `reset_landing=true` wipes the whole landing root first.
-# MAGIC Uploads use `dbutils.fs.put` in a thread pool — deterministic file names, exact header control, no `_committed_*` side files.
+# MAGIC Files are rendered to the local disk (`/tmp/lab2_online_retail/landing/wave_0N/`) and uploaded with **one**
+# MAGIC recursive `dbutils.fs.cp` per wave — deterministic file names, exact header control, no `_committed_*` side files,
+# MAGIC no Spark and no threads (Spark Connect / serverless `dbutils` are not thread-safe). If the recursive copy is not
+# MAGIC available, the notebook falls back to sequential `dbutils.fs.put`.
 
 # COMMAND ----------
 
@@ -296,16 +307,31 @@ for wave in waves:
     files = build_wave_files(sources_cache[cfg["source"]], wave, cfg, rows_per_file)
 
     wave_dir = f"{landing_root}/wave_{wave:02d}"
+    local_wave_dir = f"{LOCAL}/landing/wave_{wave:02d}"
     dbutils.fs.rm(wave_dir, recurse=True)
+    shutil.rmtree(local_wave_dir, ignore_errors=True)
+    os.makedirs(local_wave_dir, exist_ok=True)
     started = datetime.now()
 
-    def upload(item):
-        name, text = item
-        dbutils.fs.put(f"{wave_dir}/{name}", text, overwrite=True)
-        return len(text)
+    total_bytes = 0
+    for name, text in files:
+        with open(f"{local_wave_dir}/{name}", "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        total_bytes += len(text.encode("utf-8"))
 
-    with ThreadPoolExecutor(max_workers=parallelism) as pool:
-        total_bytes = sum(pool.map(upload, files))
+    try:
+        dbutils.fs.cp(f"file:{local_wave_dir}", wave_dir, recurse=True)
+        uploaded = sum(1 for f in dbutils.fs.ls(wave_dir) if f.name.endswith(".csv"))
+        if uploaded != len(files):
+            raise RuntimeError(f"recursive copy uploaded {uploaded} of {len(files)} files")
+    except Exception as err:
+        print(f"  recursive dbutils.fs.cp not usable ({str(err).splitlines()[0][:120]}); falling back to dbutils.fs.put per file")
+        dbutils.fs.rm(wave_dir, recurse=True)
+        for i, (name, text) in enumerate(files, 1):
+            dbutils.fs.put(f"{wave_dir}/{name}", text, overwrite=True)
+            if i % 50 == 0:
+                print(f"  {i}/{len(files)} files uploaded")
+    shutil.rmtree(local_wave_dir, ignore_errors=True)
 
     rows = len(wave_slice(sources_cache[cfg["source"]], cfg))
     header = files[0][1].split("\n", 1)[0] if files else ""
@@ -320,15 +346,15 @@ for wave in waves:
 
 # COMMAND ----------
 
-from pyspark.sql import functions as F
-
-listing = spark.createDataFrame(
-    [(f.path, f.name, f.size) for w in dbutils.fs.ls(landing_root) for f in dbutils.fs.ls(w.path) if f.name.endswith(".csv")],
-    "path STRING, name STRING, size LONG",
-).withColumn("wave", F.regexp_extract("path", r"(wave_\d+)", 1))
-
-display(listing.groupBy("wave").agg(F.count("*").alias("files"), F.round(F.sum("size") / 1024 / 1024, 1).alias("MB")).orderBy("wave"))
-print(f"TOTAL files in landing: {listing.count()}")
+listing = pd.DataFrame(
+    [(w.name.rstrip("/"), f.name, f.size)
+     for w in dbutils.fs.ls(landing_root) if w.name.startswith("wave_")
+     for f in dbutils.fs.ls(w.path) if f.name.endswith(".csv")],
+    columns=["wave", "name", "size"],
+)
+per_wave = listing.groupby("wave").agg(files=("name", "count"), MB=("size", lambda x: round(x.sum() / 1024 / 1024, 1))).reset_index()
+display(per_wave)
+print(f"TOTAL files in landing: {len(listing)}")
 
 # COMMAND ----------
 
