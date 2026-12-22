@@ -11,8 +11,20 @@
 # MAGIC * triggers `availableNow` / `once` / `processingTime`;
 # MAGIC * per-batch statistics via a `StreamingQueryListener` and `query.recentProgress` / `lastProgress`.
 # MAGIC
-# MAGIC Run order for the demo: wave 1 → run this notebook → wave 2 → run → wave 3 (new column) → run → wave 4 (rename) → run → wave 5 (bad types) → run.
-# MAGIC Running with `wave=all` first and this notebook once is also fine — you will just see all effects in one go.
+# MAGIC Input: daily CSV files of the UCI *Online Retail* datasets written by `00_generate_files` (see its header for the wave plan):
+# MAGIC
+# MAGIC | Wave | Header | Effect in `addNewColumns` | Effect in `rescue` |
+# MAGIC |---|---|---|---|
+# MAGIC | 1–2 | `InvoiceNo,StockCode,Description,Quantity,InvoiceDate,UnitPrice,CustomerID,Country` | schema inferred (`Quantity INT`, `UnitPrice DOUBLE`, `CustomerID INT`, `InvoiceDate TIMESTAMP` via hint) | same |
+# MAGIC | 3 | `Invoice,…,Price,Customer ID,…` (renames) | stream fails once, restarts, **3 new columns** `Invoice`, `Price`, `Customer_ID`; old ones NULL for these files | new names in `_rescued_data` |
+# MAGIC | 4 | + `ingest_batch` | one more column | in `_rescued_data` |
+# MAGIC | 5 | `Customer ID` as `17850.0` (every 3rd file), `Quantity` as `"1,200"` (every 5th) | values unparsable as INT → `_rescued_data` | same |
+# MAGIC
+# MAGIC Column names with spaces (`Customer ID`) are not valid Delta column names without column mapping, so the stream
+# MAGIC replaces spaces by `_` (`normalize_columns`) — the rename is a no-op until the column appears after evolution.
+# MAGIC
+# MAGIC Run order for the demo: wave 1 → run this notebook → wave 2 → run → wave 3 (renames) → run → wave 4 (added column) → run → wave 5 (bad types) → run.
+# MAGIC Running `00` with `wave=all` first and this notebook once is also fine — you will just see all effects in one go.
 
 # COMMAND ----------
 
@@ -28,7 +40,7 @@ dbutils.widgets.text("rescue_table", "orders_autoloader_rescue", "Bronze table (
 dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
 dbutils.widgets.text("container", "ochube", "Container")
 dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative)")
-dbutils.widgets.dropdown("file_format", "csv", ["csv", "json"], "File format")
+dbutils.widgets.dropdown("file_format", "csv", ["csv", "json"], "File format (00 writes csv)")
 dbutils.widgets.dropdown("trigger_mode", "availableNow", ["availableNow", "once", "processingTime"], "Trigger")
 dbutils.widgets.text("processing_time", "10 seconds", "processingTime interval")
 dbutils.widgets.text("run_seconds", "90", "processingTime: seconds to keep the stream running")
@@ -137,12 +149,13 @@ if "lab2_listener" not in globals():
 # MAGIC Notes on the options:
 # MAGIC
 # MAGIC * `cloudFiles.inferColumnTypes=true` — CSV/JSON are inferred as all-`STRING` by default; with this flag
-# MAGIC   `quantity` becomes `INT` and `unit_price`/`price` `DOUBLE`, which is what makes the `"N/A"` rows of wave 5
-# MAGIC   land in `_rescued_data` instead of being silently accepted.
-# MAGIC * `cloudFiles.schemaHints` — pin types you know better than inference (timestamps are never inferred).
+# MAGIC   `Quantity`/`CustomerID` become `INT` and `UnitPrice`/`Price` `DOUBLE`, which is what makes the `17850.0` and
+# MAGIC   `"1,200"` values of wave 5 land in `_rescued_data` instead of being silently accepted.
+# MAGIC * `cloudFiles.schemaHints` — pin types you know better than inference (timestamps are never inferred): `InvoiceDate TIMESTAMP`.
 # MAGIC * `rescuedDataColumn` — name of the rescue column; default `_rescued_data`, set explicitly for clarity.
-# MAGIC * `cloudFiles.maxFilesPerTrigger` — caps files per micro-batch so that a 200-file wave becomes several
+# MAGIC * `cloudFiles.maxFilesPerTrigger` — caps files per micro-batch so that a ~200-file wave becomes several
 # MAGIC   batches and the per-batch stats are meaningful (default is 1000).
+# MAGIC * `normalize_columns` — `Customer ID` → `Customer_ID`; Delta rejects spaces in column names unless column mapping is on.
 # MAGIC * Directory listing mode is used (default). For very large directories switch to file notification mode
 # MAGIC   (`cloudFiles.useNotifications=true`, needs Event Grid / Queue permissions) — not needed for 1000 files.
 
@@ -158,7 +171,7 @@ def build_reader(schema_evolution_mode: str, schema_location: str):
         .option("cloudFiles.schemaLocation", schema_location)
         .option("cloudFiles.schemaEvolutionMode", schema_evolution_mode)
         .option("cloudFiles.inferColumnTypes", "true")
-        .option("cloudFiles.schemaHints", "order_ts TIMESTAMP")
+        .option("cloudFiles.schemaHints", "InvoiceDate TIMESTAMP")
         .option("cloudFiles.maxFilesPerTrigger", max_files_per_trigger)
         .option("rescuedDataColumn", "_rescued_data")
         .option("header", "true")  # ignored for json
@@ -166,9 +179,18 @@ def build_reader(schema_evolution_mode: str, schema_location: str):
     )
 
 
+def normalize_columns(df):
+    """Spaces are not allowed in Delta column names (without column mapping): `Customer ID` -> `Customer_ID`."""
+    for c in df.columns:
+        if " " in c:
+            df = df.withColumnRenamed(c, c.replace(" ", "_"))
+    return df
+
+
 def with_metadata(df):
     return (
-        df.withColumn("source_file", F.col("_metadata.file_path"))
+        normalize_columns(df)
+        .withColumn("source_file", F.col("_metadata.file_path"))
         .withColumn("file_modification_time", F.col("_metadata.file_modification_time"))
         .withColumn("ingested_at", F.current_timestamp())
         .withColumn("load_date", F.current_date())
@@ -253,7 +275,7 @@ print(main_query.lastProgress)
 # MAGIC ### Rescue table — `schemaEvolutionMode = rescue`
 # MAGIC
 # MAGIC In `rescue` mode the schema is **frozen** after the first inference: the stream never fails and never
-# MAGIC evolves, every unknown column (wave 3 `payment_method`, wave 4 `price`) and every value that does not
+# MAGIC evolves, every unknown column (wave 3 `Invoice`/`Price`/`Customer ID`, wave 4 `ingest_batch`) and every value that does not
 # MAGIC match the inferred type is stored as JSON in `_rescued_data` together with `_file_path`.
 # MAGIC Other modes for reference: `failOnNewColumns` (fail and do not update the schema, operator must act),
 # MAGIC `none` (ignore new columns, no rescue column unless `rescuedDataColumn` is set).
@@ -342,9 +364,13 @@ display(
     .agg(
         F.count("*").alias("rows"),
         F.countDistinct("source_file").alias("files"),
-        count_not_null(main_df, "payment_method"),
-        count_not_null(main_df, "unit_price"),
-        count_not_null(main_df, "price"),
+        count_not_null(main_df, "InvoiceNo"),
+        count_not_null(main_df, "Invoice"),
+        count_not_null(main_df, "UnitPrice"),
+        count_not_null(main_df, "Price"),
+        count_not_null(main_df, "CustomerID"),
+        count_not_null(main_df, "Customer_ID"),
+        count_not_null(main_df, "ingest_batch"),
         count_not_null(main_df, "_rescued_data"),
     )
     .orderBy("wave")
@@ -353,22 +379,24 @@ display(
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC `_rescued_data` in the **main** table — only type mismatches (wave 5), because new columns were absorbed by `addNewColumns`:
+# MAGIC `_rescued_data` in the **main** table — only type mismatches (wave 5), because new columns were absorbed by `addNewColumns`.
+# MAGIC Expected shapes: `{"Customer ID":"17850.0","_file_path":…}` (every 3rd wave-5 file) and `{"Quantity":"1,200",…}` (every 5th, only rows with |Quantity| ≥ 1000):
 
 # COMMAND ----------
 
+rescued_main = spark.table(main_t["fqn"]).filter(F.col("_rescued_data").isNotNull())
 display(
-    spark.table(main_t["fqn"])
-    .filter(F.col("_rescued_data").isNotNull())
-    .select("order_id", "quantity", "_rescued_data", "source_file")
+    rescued_main
+    .select(*[c for c in ["InvoiceNo", "Invoice", "StockCode", "Quantity", "CustomerID", "Customer_ID"] if c in rescued_main.columns],
+            "_rescued_data", "source_file")
     .limit(20)
 )
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC `_rescued_data` in the **rescue** table — new columns from waves 3–4 *and* type mismatches of wave 5.
-# MAGIC Values can be pulled back out with `get_json_object` / `from_json` in the silver layer:
+# MAGIC `_rescued_data` in the **rescue** table — renamed/added columns from waves 3–5 *and* type mismatches of wave 5.
+# MAGIC Parsing it as `MAP<STRING,STRING>` is the robust way to get keys with spaces (`Customer ID`) back out in the silver layer:
 
 # COMMAND ----------
 
@@ -376,21 +404,21 @@ if run_rescue_demo:
     print("rescue schema (frozen after wave 1):")
     spark.table(rescue_t["fqn"]).printSchema()
 
-    display(
+    rescued = (
         spark.table(rescue_t["fqn"])
         .withColumn("wave", F.regexp_extract("source_file", r"(wave_\d+)", 1))
-        .withColumn("rescued_payment_method", F.get_json_object("_rescued_data", "$.payment_method"))
-        .withColumn("rescued_price", F.get_json_object("_rescued_data", "$.price"))
-        .withColumn("rescued_quantity", F.get_json_object("_rescued_data", "$.quantity"))
-        .groupBy("wave")
-        .agg(
+        .withColumn("r", F.from_json("_rescued_data", "MAP<STRING,STRING>"))
+    )
+    display(
+        rescued.groupBy("wave").agg(
             F.count("*").alias("rows"),
             F.sum(F.col("_rescued_data").isNotNull().cast("int")).alias("rescued_rows"),
-            F.sum(F.col("rescued_payment_method").isNotNull().cast("int")).alias("rescued_payment_method"),
-            F.sum(F.col("rescued_price").isNotNull().cast("int")).alias("rescued_price"),
-            F.sum(F.col("rescued_quantity").isNotNull().cast("int")).alias("rescued_quantity"),
-        )
-        .orderBy("wave")
+            F.sum(F.col("r")["Invoice"].isNotNull().cast("int")).alias("rescued_Invoice"),
+            F.sum(F.col("r")["Price"].isNotNull().cast("int")).alias("rescued_Price"),
+            F.sum(F.col("r")["Customer ID"].isNotNull().cast("int")).alias("rescued_Customer_ID"),
+            F.sum(F.col("r")["ingest_batch"].isNotNull().cast("int")).alias("rescued_ingest_batch"),
+            F.sum(F.col("r")["Quantity"].isNotNull().cast("int")).alias("rescued_Quantity"),
+        ).orderBy("wave")
     )
 
 # COMMAND ----------
