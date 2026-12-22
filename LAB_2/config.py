@@ -12,6 +12,7 @@
 # MAGIC | Catalog | `dbr_retraining_ua6028_1` |
 # MAGIC | Schemas | `ochube_bronze` / `ochube_silver` / `ochube_gold` (created on demand, `CREATE SCHEMA IF NOT EXISTS`) |
 # MAGIC | Storage base | `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/` |
+# MAGIC | Scratch volume | `dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch` → `/Volumes/dbr_retraining_ua6028_1/ochube_bronze/lab2_scratch` (managed, created on demand) |
 # MAGIC | External location | `dbr_retraining_ua6028_dl_1` (group `ua-6028-databricks`: READ/WRITE FILES, CREATE EXTERNAL TABLE, CREATE MANAGED STORAGE) |
 # MAGIC | Compute | serverless (notebooks and jobs) |
 # MAGIC
@@ -36,6 +37,12 @@ BASE_PATH = f"abfss://{CONTAINER}@{STORAGE_ACCOUNT}.dfs.core.windows.net/ochube"
 SECRET_SCOPE = "ochube-kv-scope"
 SECRET_KEY = "eventhub-connection-string"
 
+# UC managed volume used as POSIX scratch space (downloads, parquet cache, staging of landing files).
+# Serverless compute cannot use `file:/tmp` through dbutils.fs; a volume path works for open()/pandas AND dbutils.fs.
+SCRATCH_VOLUME = "lab2_scratch"
+SCRATCH_VOLUME_FQN = f"{CATALOG}.{BRONZE_SCHEMA}.{SCRATCH_VOLUME}"
+SCRATCH_PATH = f"/Volumes/{CATALOG}/{BRONZE_SCHEMA}/{SCRATCH_VOLUME}"
+
 # COMMAND ----------
 
 
@@ -52,6 +59,20 @@ def ensure_schema(catalog: str, schema: str, base_path: str = BASE_PATH) -> None
         print(f"[config] MANAGED LOCATION not accepted for {fqn} ({str(err).splitlines()[0][:160]}); "
               "creating the schema with the catalog's default storage instead")
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {fqn}")
+
+
+def ensure_volume(volume_fqn: str = SCRATCH_VOLUME_FQN, base_path: str = BASE_PATH) -> str:
+    """CREATE VOLUME IF NOT EXISTS <catalog>.<schema>.<volume> (managed) and return its /Volumes/... path.
+
+    The schema is created first with a MANAGED LOCATION under the lab storage base, so the volume's bytes land in our
+    container. Needs CREATE VOLUME on the schema (the schema owner has it).
+    """
+    catalog, schema, volume = volume_fqn.split(".")
+    ensure_schema(catalog, schema, base_path)
+    spark.sql(f"CREATE VOLUME IF NOT EXISTS `{catalog}`.`{schema}`.`{volume}` COMMENT 'LAB 2 scratch: downloads, parquet cache, landing staging'")
+    path = f"/Volumes/{catalog}/{schema}/{volume}"
+    print(f"[config] scratch volume {volume_fqn} -> {path}")
+    return path
 
 
 def check_storage(base_path: str = BASE_PATH) -> None:

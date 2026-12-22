@@ -26,6 +26,7 @@ namespace / name (and the secret scope, once it exists) must be filled in.
 | Catalog | `dbr_retraining_ua6028_1` | `CATALOG` in `config.py`, widget `catalog` |
 | Schemas | `ochube_bronze` / `ochube_silver` / `ochube_gold` — **do not exist yet**; `01`, `02`, `04` call `ensure_schema()` (`CREATE SCHEMA IF NOT EXISTS … MANAGED LOCATION <base>/<schema>`, falls back to the catalog default storage) | `config.py` |
 | Storage base | `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/` under external location `dbr_retraining_ua6028_dl_1` (group `ua-6028-databricks`: READ/WRITE FILES, CREATE EXTERNAL TABLE, CREATE MANAGED STORAGE) | `BASE_PATH` in `config.py`, widget `base_path` |
+| Scratch volume | UC managed volume `dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch` = `/Volumes/dbr_retraining_ua6028_1/ochube_bronze/lab2_scratch` — POSIX path for `pandas`/`open()` **and** a valid `dbutils.fs` path; created on demand by `ensure_volume()` (needs `CREATE VOLUME` on the schema — the schema owner has it). Holds downloads, the parquet cache and the per-wave staging folder; bytes land under the schema's managed location, i.e. in our storage base | `config.py`, `00` |
 | Compute | serverless for notebooks and the job | `05_streaming_job.json` has no cluster spec; `04` tolerates non-settable Spark confs |
 | Secrets / Event Hub | scope `ochube-kv-scope`, key `eventhub-connection-string`, namespace + hub name — **not yet known in the new workspace**; widgets, `get_secret()` raises a readable error listing the visible scopes | `03`, `04`, `05` placeholders `<cohort-namespace>` / `<cohort-eventhub>` |
 
@@ -38,8 +39,8 @@ before any download.
 
 ```
 LAB_2/
-├── config.py                  shared constants (catalog, storage base, user, secret scope) + ensure_schema / check_storage / get_secret
-├── 00_generate_files.py       storage smoke test, UCI Online Retail -> ~990 daily CSV files in 5 waves (schema changes in waves 3-5)
+├── config.py                  shared constants (catalog, storage base, scratch volume, user, secret scope) + ensure_schema / ensure_volume / check_storage / get_secret
+├── 00_generate_files.py       storage smoke test, UCI Online Retail -> ~990 daily CSV files in 5 waves (schema changes in waves 3-5); pandas + dbutils.fs only
 ├── 01_autoloader_ingest.py    Auto Loader -> bronze, addNewColumns + rescue, triggers, stats
 ├── 02_checkpoint_reload.py    keep / reset checkpoint / full reload / backfill + idempotent foreachBatch sink
 ├── 03_eventhub_producer.py    azure-eventhub SDK producer (synthetic orders or Wikipedia SSE)
@@ -52,11 +53,19 @@ Storage conventions under `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.win
 
 ```
 _smoke_test/                                                 created by the smoke test in 00
-ochube_bronze/ (ochube_silver/, ochube_gold/)                managed location of each schema (ensure_schema)
-raw/online_retail/<zip>, parquet/<source>/data.parquet       cached source downloads (re-runs skip the download)
+ochube_bronze/ (ochube_silver/, ochube_gold/)                managed location of each schema (ensure_schema) — incl. the lab2_scratch volume
 landing/retail_org/orders/wave_0N/orders_w0N_<date>_pK.csv   Auto Loader input, one file per invoice day (chunked above rows_per_file)
 _checkpoints/ochube_bronze/<table>/                          one checkpoint per streaming sink
 _schemas/ochube_bronze/<table>/                              Auto Loader schemaLocation per table
+```
+
+Scratch volume `/Volumes/dbr_retraining_ua6028_1/ochube_bronze/lab2_scratch/`:
+
+```
+raw/online_retail/online_retail.csv                         copy of /databricks-datasets/online_retail (latin-1)
+raw/online_retail/<uci zip>, *.xlsx                          UCI downloads (only when needed)
+raw/online_retail/<source>.parquet                           normalised parquet cache per source (re-runs skip download/parse)
+landing/wave_0N/                                             staging of one wave before the recursive dbutils.fs.cp to ADLS (deleted afterwards)
 ```
 
 ## Dataset: UCI Online Retail / Online Retail II
@@ -69,9 +78,9 @@ Real transactions of a UK-based online gift retailer (Chen, D., UCI Machine Lear
 | [Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) (UCI id 352; also shipped as `/databricks-datasets/online_retail/data-001/data.csv`) | 2010-12-01 … 2011-12-09 | 541 909 | `InvoiceNo,StockCode,Description,Quantity,InvoiceDate,UnitPrice,CustomerID,Country` (**OLD**) |
 | [Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii) (UCI id 502), xlsx sheet *Year 2009-2010* | 2009-12-01 … 2010-12-09 | 525 461 | `Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country` (**NEW**) |
 
-`00_generate_files` reads the sources on the driver (Databricks dataset first, otherwise HTTP download of the UCI
-zip → `pandas.read_excel(engine="openpyxl")`), caches zip + parquet under `raw/online_retail/`, and writes **one
-CSV per invoice day** (days above `rows_per_file=1500` rows are split into `_p1`, `_p2`, …):
+`00_generate_files` reads the sources with plain `pandas` (Databricks dataset copied into the scratch volume first,
+otherwise HTTP download of the UCI zip into the volume → `pandas.read_excel(engine="openpyxl")`), caches a parquet copy
+per source in the volume, and writes **one CSV per invoice day** (days above `rows_per_file=1500` rows are split into `_p1`, `_p2`, …):
 
 | Wave | Source rows | Header written | What Auto Loader sees | ≈ files |
 |------|-------------|----------------|-----------------------|---------|
@@ -92,7 +101,8 @@ silver layer (Lab 3) to deal with.
 ## Prerequisites
 
 1. You are a member of `ua-6028-databricks`: `USE CATALOG dbr_retraining_ua6028_1` works and the smoke test in `00`
-   can create a folder under the storage base (external location `dbr_retraining_ua6028_dl_1`).
+   can create a folder under the storage base (external location `dbr_retraining_ua6028_dl_1`). `00` also needs
+   `CREATE VOLUME` on `ochube_bronze` for the scratch volume (you own the schema, so you have it).
 2. Secret scope `ochube-kv-scope` with key `eventhub-connection-string` (namespace- or hub-level SAS string with
    *Send* + *Listen*). Not yet created in the new workspace — until then `03`/`04` stop with a readable error
    from `get_secret()`. Check with `dbutils.secrets.listScopes()` / `dbutils.secrets.list("ochube-kv-scope")`.
@@ -101,8 +111,9 @@ silver layer (Lab 3) to deal with.
    (`spark`, `dbutils.fs/secrets/widgets`, `%pip`, `%run`, Structured Streaming with `availableNow`);
    `04` only *tries* to set the state-store confs and prints a note when the platform manages them. The optional
    `azure-eventhubs-spark` connector (JVM access) needs a classic single-user cluster and is documentation only.
-   `00` is pure `pandas` + `dbutils.fs` (no Spark session needed), needs outbound HTTPS to `archive.ics.uci.edu`
-   (only when the Databricks dataset copy is not available) and installs `openpyxl` with `%pip`.
+   `00` is pure `pandas` + `dbutils.fs` on a UC volume (no `file:/tmp`, which serverless `dbutils.fs` refuses), needs
+   outbound HTTPS to `archive.ics.uci.edu` (only when the Databricks dataset copy is not available) and installs
+   `openpyxl` with `%pip`.
 
 ## Step-by-step run (Databricks Repos, branch `lab2`)
 
@@ -111,8 +122,8 @@ also pays for the `%pip install`).
 
 | # | Notebook, widgets | What happens | Expect | Time |
 |---|-------------------|--------------|--------|------|
-| 0 | `00_generate_files` — run the first cells up to the **smoke test** | `%pip install openpyxl`, `%run ./config`, `check_storage()` | `[config] storage OK: abfss://unity-catalog@…/ochube` and a listing (initially only `_smoke_test`) — if it raises, fix the external location grants first | 1 min |
-| 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`). First run only: the sources are downloaded and cached | `/databricks-datasets` CSV → parquet cache; ~230 files in `wave_01/` | verification cell lists `wave_01` with ~230 files; header of the sample file is the OLD one | 2–4 min (first run), 1 min after |
+| 0 | `00_generate_files` — run the first cells up to the **Parameters** cell | `%pip install openpyxl`, `%run ./config`, `check_storage()`, `ensure_volume()` | `[config] storage OK: abfss://unity-catalog@…/ochube` + listing, then `[config] scratch volume dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch -> /Volumes/…` — if either raises, fix the grants first | 1 min |
+| 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`). First run only: the sources are copied/downloaded and cached in the volume | `/databricks-datasets` CSV → volume → parquet cache; ~230 files staged in the volume and copied to `wave_01/` | verification cell lists `wave_01` with ~230 files; header of the sample file is the OLD one | 2–4 min (first run), 1 min after |
 | 2 | `01_autoloader_ingest` — defaults (`trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true`) | schema `ochube_bronze` created (`ensure_schema`), table `orders_autoloader` created; 3 micro-batches (100/100/~30 files); rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
 | 3 | `00` `wave=2` → `01` | +~200 files, no schema change | 2 more batches, `files` per wave = ~230 / ~200, no restart | 1 + 2 min |
 | 4 | `00` `wave=3` → `01` | first batch fails with `UnknownFieldException`, the notebook restarts the query once | columns `Invoice`, `Price`, `Customer_ID` appear; for waves 1–2 they are NULL, for wave 3 `InvoiceNo`/`UnitPrice`/`CustomerID` are NULL. Rescue table: `rescued_Invoice` = rows of wave 3 | 1 + 3 min |
@@ -253,7 +264,9 @@ purpose in *file-notification* mode (lost notifications) and has no effect in li
 | `03`/`04` raise `Secret 'eventhub-connection-string' in scope 'ochube-kv-scope' is not available` | the scope does not exist yet in the new workspace — create it (Key Vault-backed or Databricks-backed) and add the key, or change the `secret_scope`/`secret_key` widgets |
 | `04` prints `note: spark.sql.shuffle.partitions cannot be set on this compute` | expected on serverless; state-store settings are platform-managed |
 | `ensure_schema` prints `MANAGED LOCATION not accepted` | the group lacks CREATE MANAGED STORAGE on the external location; schema is created in the catalog default storage — harmless for the lab |
-| `00` fails downloading from `archive.ics.uci.edu` | cluster has no outbound internet; upload the two UCI zips manually to `raw/online_retail/` (names `online_retail.zip`, `online_retail_ii.zip`) and rerun |
+| `00` fails downloading from `archive.ics.uci.edu` | compute has no outbound internet; upload the two UCI zips manually into the volume folder `raw/online_retail/` (names `online_retail.zip`, `online_retail_ii.zip`, Catalog Explorer → Volumes → Upload) and rerun |
+| `00` fails with `LocalFilesystemAccessDeniedException: Cannot access non /Workspace local filesystem path: file:/tmp/…` | older revision of `00` used `/tmp`; serverless `dbutils.fs` only accepts `/Workspace` local paths — the current `00` uses the UC volume `lab2_scratch` for all scratch files |
+| `00` fails in `ensure_volume` with `PERMISSION_DENIED` / `CREATE VOLUME` | you need `CREATE VOLUME` on `ochube_bronze` (schema owner has it); or point the `scratch_volume` widget to an existing volume you can write to |
 | `00` fails with `TypeError: Object of type PlanMetrics is not JSON serializable` | you are on an older revision of `00` that used `spark.read.csv(...).toPandas()`; on serverless (Spark Connect) that call breaks — the current `00` is pure `pandas` + `dbutils.fs` and never touches Spark |
 | `00` slow on wave 3/4 | xlsx parsing of Online Retail II takes 3–5 min the first time; the parquet cache makes later waves fast |
 | `UnknownFieldException` and the run stops | expected in `addNewColumns`; rerun (notebook does it automatically, jobs via retry) |

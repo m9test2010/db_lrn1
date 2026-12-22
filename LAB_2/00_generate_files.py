@@ -22,8 +22,10 @@
 # MAGIC \* one file per invoice day, days with more than `rows_per_file` rows are chunked (`…_p2.csv`); the exact count
 # MAGIC is printed at the end (≈ 990 with the default `rows_per_file = 1500`).
 # MAGIC
-# MAGIC Paths (relative to the storage base from `config`, `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/`):
-# MAGIC `raw/online_retail/` — cached downloads (zip/xlsx) and a parquet copy per source; `landing/retail_org/orders/wave_0N/orders_w0N_<date>_pK.csv` — Auto Loader input.
+# MAGIC Paths: landing `<base>/landing/retail_org/orders/wave_0N/orders_w0N_<date>_pK.csv` (ADLS, the Auto Loader input;
+# MAGIC `<base>` = `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube`). Scratch space — downloads, parquet
+# MAGIC cache, staging of each wave before upload — is the UC managed volume `dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch`
+# MAGIC (`/Volumes/.../lab2_scratch/raw/online_retail/`, `/Volumes/.../lab2_scratch/landing/`), created on demand.
 # MAGIC
 # MAGIC Attribution: Chen, D. (2015). *Online Retail* and (2019) *Online Retail II*, UCI Machine Learning Repository, CC BY 4.0.
 
@@ -58,7 +60,7 @@ check_storage(BASE_PATH)
 # COMMAND ----------
 
 dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
-dbutils.widgets.text("raw_path", "raw/online_retail", "Raw cache path (relative to base)")
+dbutils.widgets.text("scratch_volume", SCRATCH_VOLUME_FQN, "Scratch volume (catalog.schema.volume)")
 dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative to base)")
 dbutils.widgets.text("rows_per_file", "1500", "Max rows per file (days above are chunked)")
 dbutils.widgets.dropdown("wave", "1", ["1", "2", "3", "4", "5", "all"], "Wave to generate")
@@ -66,7 +68,7 @@ dbutils.widgets.dropdown("reset_landing", "false", ["false", "true"], "Delete th
 dbutils.widgets.dropdown("reset_raw_cache", "false", ["false", "true"], "Re-download sources (ignore raw cache)")
 
 base_path = dbutils.widgets.get("base_path").rstrip("/")
-raw_path = dbutils.widgets.get("raw_path").strip("/")
+scratch_volume = dbutils.widgets.get("scratch_volume").strip()
 landing_path = dbutils.widgets.get("landing_path").strip("/")
 rows_per_file = int(dbutils.widgets.get("rows_per_file"))
 wave_param = dbutils.widgets.get("wave")
@@ -74,11 +76,16 @@ reset_landing = dbutils.widgets.get("reset_landing") == "true"
 reset_raw_cache = dbutils.widgets.get("reset_raw_cache") == "true"
 
 root = base_path
-raw_root = f"{root}/{raw_path}"
 landing_root = f"{root}/{landing_path}"
 waves = [1, 2, 3, 4, 5] if wave_param == "all" else [int(wave_param)]
 
-print(f"raw_root     = {raw_root}")
+SCRATCH = ensure_volume(scratch_volume, root)  # CREATE SCHEMA/VOLUME IF NOT EXISTS -> /Volumes/<catalog>/<schema>/<volume>
+RAW = f"{SCRATCH}/raw/online_retail"
+STAGING = f"{SCRATCH}/landing"
+dbutils.fs.mkdirs(RAW)      # /Volumes paths are valid for dbutils.fs as well as for open()/pandas
+dbutils.fs.mkdirs(STAGING)
+
+print(f"scratch      = {SCRATCH} (raw cache: {RAW}, staging: {STAGING})")
 print(f"landing_root = {landing_root}")
 print(f"waves        = {waves}, rows_per_file = {rows_per_file}")
 
@@ -119,16 +126,20 @@ SOURCES = {
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Source loading with a raw cache in ADLS
+# MAGIC ## Source loading with a raw cache in the scratch volume
 # MAGIC
-# MAGIC Order of preference per source: parquet cache in `raw/online_retail/parquet/<source>/` → `/databricks-datasets`
-# MAGIC CSV (Online Retail only) → UCI zip (cached in `raw/online_retail/` after the first download, parsed with
-# MAGIC `pandas` + `openpyxl`; the 525k-row xlsx sheet takes ~3–5 min to parse, which is exactly why the parquet cache exists).
-# MAGIC All files go through the notebook's local disk (`/tmp`) and `dbutils.fs.cp`, because `pandas` cannot open `abfss://` directly.
+# MAGIC Order of preference per source: parquet cache `<volume>/raw/online_retail/<source>.parquet` → `/databricks-datasets`
+# MAGIC CSV (Online Retail only; copied once into the volume with `dbutils.fs.cp`, latin-1 encoded) → UCI zip (downloaded
+# MAGIC with `urllib` straight into the volume, parsed with `pandas` + `openpyxl`; the 525k-row xlsx sheet takes ~3–5 min,
+# MAGIC which is exactly why the parquet cache exists).
 # MAGIC
-# MAGIC **No Spark in this notebook** — only `pandas` + `dbutils.fs`. On serverless compute (Spark Connect)
-# MAGIC `spark.read.csv(...).toPandas()` fails with `TypeError: Object of type PlanMetrics is not JSON serializable`, and
-# MAGIC a Spark session is not needed for 45 MB of CSV anyway. The Databricks copy of the CSV is latin-1 encoded.
+# MAGIC Why a **UC volume** and not `/tmp`: `pandas`/`open()`/`zipfile` need a POSIX path, `dbutils.fs` needs a
+# MAGIC DBFS-style path — `/Volumes/<catalog>/<schema>/<volume>/…` is both. On serverless compute `dbutils.fs` refuses
+# MAGIC `file:/tmp` (`LocalFilesystemAccessDeniedException`), and the same code path works on classic clusters.
+# MAGIC
+# MAGIC **No Spark DataFrames in this notebook** — only `pandas` + `dbutils.fs` (+ the DDL in `ensure_volume`). On serverless
+# MAGIC (Spark Connect) `spark.read.csv(...).toPandas()` fails with `TypeError: Object of type PlanMetrics is not JSON serializable`,
+# MAGIC and a Spark session is not needed for 45 MB of CSV anyway.
 
 # COMMAND ----------
 
@@ -140,9 +151,6 @@ import shutil
 from datetime import datetime
 
 import pandas as pd
-
-LOCAL = "/tmp/lab2_online_retail"
-os.makedirs(LOCAL, exist_ok=True)
 
 
 def fs_exists(path: str) -> bool:
@@ -176,42 +184,37 @@ def normalize(pdf: pd.DataFrame) -> pd.DataFrame:
 
 
 def download_uci_zip(source: str) -> str:
-    """Returns local path of the xlsx inside the UCI zip; zip is cached in raw_root."""
+    """Returns the path of the xlsx inside the UCI zip; the zip is cached in the scratch volume."""
     cfg = SOURCES[source]
-    zip_name = cfg["uci_zip"].rsplit("/", 1)[-1].replace("+", "_")
-    raw_zip = f"{raw_root}/{zip_name}"
-    local_zip = f"{LOCAL}/{zip_name}"
-    if fs_exists(raw_zip) and not reset_raw_cache:
-        print(f"  raw cache hit: {raw_zip}")
-        dbutils.fs.cp(raw_zip, f"file:{local_zip}")
+    zip_path = f"{RAW}/{cfg['uci_zip'].rsplit('/', 1)[-1].replace('+', '_')}"
+    if os.path.exists(zip_path) and not reset_raw_cache:
+        print(f"  raw cache hit: {zip_path}")
     else:
-        print(f"  downloading {cfg['uci_zip']} ...")
+        print(f"  downloading {cfg['uci_zip']} -> {zip_path} ...")
         req = urllib.request.Request(cfg["uci_zip"], headers={"User-Agent": "Mozilla/5.0 (Databricks lab)"})
-        with urllib.request.urlopen(req, timeout=120) as resp, open(local_zip, "wb") as out:
-            out.write(resp.read())
-        dbutils.fs.cp(f"file:{local_zip}", raw_zip)
-        print(f"  cached to {raw_zip}")
-    with zipfile.ZipFile(local_zip) as zf:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+    with zipfile.ZipFile(zip_path) as zf:
         member = next(n for n in zf.namelist() if n.endswith(".xlsx"))
-        zf.extract(member, LOCAL)
-    return os.path.join(LOCAL, member)
+        zf.extract(member, RAW)
+    return os.path.join(RAW, member)
 
 
 def load_source(source: str) -> pd.DataFrame:
     cfg = SOURCES[source]
-    parquet_dir = f"{raw_root}/parquet/{source}"
-    local_parquet = f"{LOCAL}/{source}.parquet"
+    parquet_path = f"{RAW}/{source}.parquet"
 
-    if fs_exists(parquet_dir) and not reset_raw_cache:
-        print(f"[{source}] parquet cache hit")
-        dbutils.fs.cp(f"{parquet_dir}/data.parquet", f"file:{local_parquet}")
-        return pd.read_parquet(local_parquet)
+    if os.path.exists(parquet_path) and not reset_raw_cache:
+        print(f"[{source}] parquet cache hit: {parquet_path}")
+        return pd.read_parquet(parquet_path)
 
     if cfg["dbfs_csv"] and fs_exists(cfg["dbfs_csv"]):
-        print(f"[{source}] copying {cfg['dbfs_csv']} to local disk and reading with pandas")
-        local_csv = f"{LOCAL}/{source}.csv"
-        dbutils.fs.cp(f"dbfs:{cfg['dbfs_csv']}", f"file:{local_csv}")
-        pdf = pd.read_csv(local_csv, encoding="ISO-8859-1", dtype=str, keep_default_na=False, na_values=[""])
+        csv_path = f"{RAW}/{source}.csv"
+        if not os.path.exists(csv_path) or reset_raw_cache:
+            print(f"[{source}] copying dbfs:{cfg['dbfs_csv']} -> {csv_path}")
+            dbutils.fs.cp(f"dbfs:{cfg['dbfs_csv']}", csv_path)
+        print(f"[{source}] reading {csv_path} with pandas (latin-1)")
+        pdf = pd.read_csv(csv_path, encoding="ISO-8859-1", dtype=str, keep_default_na=False, na_values=[""])
     else:
         xlsx = download_uci_zip(source)
         print(f"[{source}] parsing {os.path.basename(xlsx)} sheet={cfg['sheet']!r} (several minutes) ...")
@@ -221,9 +224,8 @@ def load_source(source: str) -> pd.DataFrame:
 
     pdf = normalize(pdf)
     try:
-        pdf.to_parquet(local_parquet, index=False)
-        dbutils.fs.cp(f"file:{local_parquet}", f"{parquet_dir}/data.parquet")
-        cache_note = f"parquet cached at {parquet_dir}"
+        pdf.to_parquet(parquet_path, index=False)
+        cache_note = f"parquet cached at {parquet_path}"
     except Exception as err:  # the cache is an optimisation only
         cache_note = f"parquet cache NOT written ({str(err).splitlines()[0][:120]})"
     print(f"[{source}] {len(pdf):,} rows, {pdf['InvoiceDate'].min():%Y-%m-%d} … {pdf['InvoiceDate'].max():%Y-%m-%d}; {cache_note}")
@@ -286,10 +288,10 @@ def build_wave_files(pdf: pd.DataFrame, wave: int, cfg: dict, max_rows: int) -> 
 # MAGIC %md
 # MAGIC ## Generate and upload
 # MAGIC Each wave folder is removed and rewritten (idempotent per wave); `reset_landing=true` wipes the whole landing root first.
-# MAGIC Files are rendered to the local disk (`/tmp/lab2_online_retail/landing/wave_0N/`) and uploaded with **one**
-# MAGIC recursive `dbutils.fs.cp` per wave — deterministic file names, exact header control, no `_committed_*` side files,
-# MAGIC no Spark and no threads (Spark Connect / serverless `dbutils` are not thread-safe). If the recursive copy is not
-# MAGIC available, the notebook falls back to sequential `dbutils.fs.put`.
+# MAGIC Files are rendered with plain Python into the scratch volume (`<volume>/landing/wave_0N/`) and uploaded to the
+# MAGIC ADLS landing zone with **one** recursive `dbutils.fs.cp` per wave — deterministic file names, exact header control,
+# MAGIC no `_committed_*` side files, no Spark and no threads (Spark Connect / serverless `dbutils` are not thread-safe).
+# MAGIC If the recursive copy fails, the notebook falls back to sequential `dbutils.fs.put`. The staging folder is removed afterwards.
 
 # COMMAND ----------
 
@@ -307,20 +309,20 @@ for wave in waves:
     files = build_wave_files(sources_cache[cfg["source"]], wave, cfg, rows_per_file)
 
     wave_dir = f"{landing_root}/wave_{wave:02d}"
-    local_wave_dir = f"{LOCAL}/landing/wave_{wave:02d}"
+    staging_dir = f"{STAGING}/wave_{wave:02d}"
     dbutils.fs.rm(wave_dir, recurse=True)
-    shutil.rmtree(local_wave_dir, ignore_errors=True)
-    os.makedirs(local_wave_dir, exist_ok=True)
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    os.makedirs(staging_dir, exist_ok=True)
     started = datetime.now()
 
     total_bytes = 0
     for name, text in files:
-        with open(f"{local_wave_dir}/{name}", "w", encoding="utf-8", newline="") as fh:
+        with open(f"{staging_dir}/{name}", "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
         total_bytes += len(text.encode("utf-8"))
 
     try:
-        dbutils.fs.cp(f"file:{local_wave_dir}", wave_dir, recurse=True)
+        dbutils.fs.cp(staging_dir, wave_dir, recurse=True)
         uploaded = sum(1 for f in dbutils.fs.ls(wave_dir) if f.name.endswith(".csv"))
         if uploaded != len(files):
             raise RuntimeError(f"recursive copy uploaded {uploaded} of {len(files)} files")
@@ -331,7 +333,7 @@ for wave in waves:
             dbutils.fs.put(f"{wave_dir}/{name}", text, overwrite=True)
             if i % 50 == 0:
                 print(f"  {i}/{len(files)} files uploaded")
-    shutil.rmtree(local_wave_dir, ignore_errors=True)
+    shutil.rmtree(staging_dir, ignore_errors=True)
 
     rows = len(wave_slice(sources_cache[cfg["source"]], cfg))
     header = files[0][1].split("\n", 1)[0] if files else ""
