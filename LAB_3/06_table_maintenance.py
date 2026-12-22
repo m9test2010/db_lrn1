@@ -13,8 +13,12 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("silver_schema", "ochube_silver", "Silver schema")
+# MAGIC %run ../LAB_2/config
+
+# COMMAND ----------
+
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("silver_schema", SILVER_SCHEMA, "Silver schema")
 dbutils.widgets.text("table", "orders", "Table to maintain")
 dbutils.widgets.text("vacuum_retention_hours", "168", "VACUUM RETAIN hours (>= 168 recommended)")
 dbutils.widgets.dropdown("run_vacuum", "dry_run", ["dry_run", "execute", "skip"], "VACUUM mode")
@@ -195,8 +199,8 @@ for k in ["delta.autoOptimize.optimizeWrite", "delta.autoOptimize.autoCompact", 
 # MAGIC toggled per catalog/schema:
 # MAGIC
 # MAGIC ```sql
-# MAGIC ALTER SCHEMA dbr_retraining_ua6028.ochube_silver ENABLE PREDICTIVE OPTIMIZATION;
-# MAGIC DESCRIBE SCHEMA EXTENDED dbr_retraining_ua6028.ochube_silver;   -- shows "Predictive Optimization: ENABLE (inherited)"
+# MAGIC ALTER SCHEMA dbr_retraining_ua6028_1.ochube_silver ENABLE PREDICTIVE OPTIMIZATION;
+# MAGIC DESCRIBE SCHEMA EXTENDED dbr_retraining_ua6028_1.ochube_silver;   -- shows "Predictive Optimization: ENABLE (inherited)"
 # MAGIC SELECT * FROM system.storage.predictive_optimization_operations_history WHERE schema_name = 'ochube_silver';
 # MAGIC ```
 # MAGIC With it enabled, the maintenance task in `07_silver_job.json` becomes optional (keep `ANALYZE` on hot join keys

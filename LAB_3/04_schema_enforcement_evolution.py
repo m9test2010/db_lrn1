@@ -15,8 +15,12 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("silver_schema", "ochube_silver", "Silver schema")
+# MAGIC %run ../LAB_2/config
+
+# COMMAND ----------
+
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("silver_schema", SILVER_SCHEMA, "Silver schema")
 dbutils.widgets.text("lab_table", "schema_lab_orders", "Scratch table name")
 dbutils.widgets.dropdown("drop_lab_table_at_end", "false", ["false", "true"], "Drop scratch table at the end")
 
@@ -26,7 +30,7 @@ LAB = f"{catalog}.{silver_schema}.{dbutils.widgets.get('lab_table')}"
 drop_at_end = dbutils.widgets.get("drop_lab_table_at_end") == "true"
 
 spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {silver_schema}")
+ensure_schema(catalog, silver_schema)
 print("scratch table:", LAB)
 
 # COMMAND ----------

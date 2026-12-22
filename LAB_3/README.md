@@ -1,9 +1,16 @@
 # LAB 3 — Silver layer: MERGE, SCD, schema governance, data quality, maintenance
 
 Builds on Lab 1 (bronze `customers`, Unity Catalog setup) and Lab 2 (bronze `orders_autoloader` from Auto Loader,
-bronze `events` from Event Hub). Catalog `dbr_retraining_ua6028`, schemas `ochube_bronze` → `ochube_silver`
-(→ `ochube_gold` for DQ metrics). Same notebook style as Lab 2: `.py` sources in Databricks notebook format,
-widgets for every parameter, defaults = the Lab 1/2 names.
+bronze `events` from Event Hub). Catalog `dbr_retraining_ua6028_1`, schemas `ochube_bronze` → `ochube_silver`
+(→ `ochube_gold` for DQ metrics), storage base `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/`.
+Same notebook style as Lab 2: `.py` sources in Databricks notebook format, widgets for every parameter.
+
+**Configuration** is shared with Lab 2: `01_silver_design`, `04` and `06` start with `%run ../LAB_2/config`
+(`02`/`03`/`05` get it through `%run ./01_silver_design`), so catalog / storage base / user e-mail live in
+`LAB_2/config.py` only. Schemas are created on demand with `ensure_schema()` (`CREATE SCHEMA IF NOT EXISTS …
+MANAGED LOCATION <base>/<schema>`, fallback to the catalog default storage). Workspace:
+https://adb-7405608636763979.19.azuredatabricks.net/, Git folder `/Workspace/Users/ochube@softserve.academy/db_lrn1`,
+compute: serverless.
 
 ## Layout
 
@@ -15,7 +22,7 @@ LAB_3/
 ├── 04_schema_enforcement_evolution.py  rejected writes, mergeSchema, autoMerge, type widening, column mapping, data contract
 ├── 05_data_quality.py                  CHECK constraints, quarantine table, expectations, gold.dq_metrics, DLT mapping
 ├── 06_table_maintenance.py             OPTIMIZE, VACUUM, Liquid Clustering vs ZORDER vs partitioning, predictive optimization
-├── 07_silver_job.json                  Jobs API 2.1 definition with task dependencies, single-node job cluster
+├── 07_silver_job.json                  Jobs API 2.1 definition with task dependencies, serverless job compute
 └── README.md
 ```
 
@@ -38,9 +45,12 @@ Every silver table carries `ingested_at`, `processed_at`, `source_file`, `batch_
 
 - Lab 2 bronze tables populated: `ochube_bronze.orders_autoloader` (ideally all 5 waves, so that
   `payment_method`/`price`/`_rescued_data` exist), optionally `ochube_bronze.events` (producer + consumer run once).
+  **Note:** Lab 2 now ingests the real UCI Online Retail data (`InvoiceNo`/`Invoice`, `StockCode`, `Quantity`,
+  `InvoiceDate`, `UnitPrice`/`Price`, `CustomerID`/`Customer_ID`, …); `clean_orders` in `01` still targets the former
+  synthetic columns and needs a follow-up mapping — see *Lab 3 compatibility note* in `LAB_2/README.md`.
 - Lab 1 `ochube_bronze.customers` (retail_org `customers.csv`). `01` tolerates missing attribute columns.
-- DBR 14.3 LTS+; 15.4 LTS used in the job (Liquid Clustering, `array_compact`, `try_cast`, Delta type widening).
-  `03`/`05` need `delta.tables.DeltaTable`, i.e. not a SQL warehouse.
+- Serverless compute for notebooks and the job (Liquid Clustering, `array_compact`, `try_cast`, Delta type widening
+  are all available there). `03`/`05` need `delta.tables.DeltaTable`, i.e. not a SQL warehouse.
 
 ## Run order
 
@@ -118,12 +128,12 @@ documentation.
 
 `silver_design → {silver_merge_orders_events, scd_customers} → data_quality → table_maintenance` (maintenance has
 `run_if: ALL_DONE`, so compaction still happens when DQ fails). Hourly at :15 Europe/Kiev — after the Lab 2 bronze
-job (every 30 min) — on one single-node spot job cluster with Photon; cluster lives only for the run
-(~10 min). `data_quality` runs with `fail_on_error=true` and `max_retries: 0` (a DQ failure is a signal, not a
+job (every 30 min) — on serverless job compute (no cluster definition in the JSON, `performance_target: STANDARD`);
+compute lives only for the run (~10 min). `data_quality` runs with `fail_on_error=true` and `max_retries: 0` (a DQ failure is a signal, not a
 flake). VACUUM is dry-run in the hourly job; clone the job weekly with `run_vacuum=execute`, or enable predictive
 optimization and drop the task.
 
-Replace `<user@domain>` in notebook paths, then:
+Notebook paths and the failure e-mail already point to `ochube@softserve.academy`; then:
 
 ```bash
 databricks jobs create --json @LAB_3/07_silver_job.json

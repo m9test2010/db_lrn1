@@ -24,35 +24,39 @@
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ## Parameters
+# MAGIC %run ../LAB_2/config
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("bronze_schema", "ochube_bronze", "Bronze schema")
-dbutils.widgets.text("silver_schema", "ochube_silver", "Silver schema")
-dbutils.widgets.text("gold_schema", "ochube_gold", "Gold schema")
-dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
-dbutils.widgets.text("container", "ochube", "Container")
+# MAGIC %md
+# MAGIC ## Parameters
+# MAGIC Defaults come from `LAB_2/config.py` (catalog `dbr_retraining_ua6028_1`, storage base
+# MAGIC `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube`) — rename there, not here.
+
+# COMMAND ----------
+
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("bronze_schema", BRONZE_SCHEMA, "Bronze schema")
+dbutils.widgets.text("silver_schema", SILVER_SCHEMA, "Silver schema")
+dbutils.widgets.text("gold_schema", GOLD_SCHEMA, "Gold schema")
+dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
 dbutils.widgets.dropdown("run_demo", "true", ["true", "false"], "Show rules on bronze sample")
 
 catalog = dbutils.widgets.get("catalog")
 bronze_schema = dbutils.widgets.get("bronze_schema")
 silver_schema = dbutils.widgets.get("silver_schema")
 gold_schema = dbutils.widgets.get("gold_schema")
-storage_account = dbutils.widgets.get("storage_account")
-container = dbutils.widgets.get("container")
+base_path = dbutils.widgets.get("base_path").rstrip("/")
 run_demo = dbutils.widgets.get("run_demo") == "true"
 
-root = f"abfss://{container}@{storage_account}.dfs.core.windows.net"
+root = base_path
 bronze = f"{catalog}.{bronze_schema}"
 silver = f"{catalog}.{silver_schema}"
 gold = f"{catalog}.{gold_schema}"
 
 spark.sql(f"USE CATALOG {catalog}")
-for s in (silver_schema, gold_schema):
-    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {s} MANAGED LOCATION '{root}/{s.split('_')[-1]}'")
+for s in (bronze_schema, silver_schema, gold_schema):
+    ensure_schema(catalog, s, root)  # CREATE SCHEMA IF NOT EXISTS ... MANAGED LOCATION <base>/<schema>, with fallback
 
 print(f"bronze={bronze}  silver={silver}  gold={gold}")
 
