@@ -13,21 +13,24 @@
 
 # COMMAND ----------
 
+# MAGIC %run ./config
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Parameters
 
 # COMMAND ----------
 
-dbutils.widgets.text("secret_scope", "ochube-kv-scope", "Secret scope")
-dbutils.widgets.text("secret_key", "eventhub-connection-string", "Secret key (EH connection string)")
+dbutils.widgets.text("secret_scope", SECRET_SCOPE, "Secret scope")
+dbutils.widgets.text("secret_key", SECRET_KEY, "Secret key (EH connection string)")
 dbutils.widgets.text("eventhub_namespace", "", "Event Hub namespace (without .servicebus.windows.net)")
 dbutils.widgets.text("eventhub_name", "", "Event Hub name")
 dbutils.widgets.text("consumer_group", "$Default", "Consumer group (kafka.group.id)")
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("bronze_schema", "ochube_bronze", "Bronze schema")
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("bronze_schema", BRONZE_SCHEMA, "Bronze schema")
 dbutils.widgets.text("table", "events", "Bronze table")
-dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
-dbutils.widgets.text("container", "ochube", "Container")
+dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
 dbutils.widgets.dropdown("starting_offsets", "earliest", ["earliest", "latest"], "startingOffsets (first run only)")
 dbutils.widgets.dropdown("trigger_mode", "availableNow", ["availableNow", "processingTime"], "Trigger")
 dbutils.widgets.text("processing_time", "10 seconds", "processingTime interval")
@@ -43,8 +46,7 @@ consumer_group = dbutils.widgets.get("consumer_group")
 catalog = dbutils.widgets.get("catalog")
 bronze_schema = dbutils.widgets.get("bronze_schema")
 table = dbutils.widgets.get("table")
-storage_account = dbutils.widgets.get("storage_account")
-container = dbutils.widgets.get("container")
+base_path = dbutils.widgets.get("base_path").rstrip("/")
 starting_offsets = dbutils.widgets.get("starting_offsets")
 trigger_mode = dbutils.widgets.get("trigger_mode")
 processing_time = dbutils.widgets.get("processing_time")
@@ -52,13 +54,13 @@ run_seconds = int(dbutils.widgets.get("run_seconds"))
 max_offsets_per_trigger = int(dbutils.widgets.get("max_offsets_per_trigger"))
 dedupe = dbutils.widgets.get("dedupe") == "true"
 
-root = f"abfss://{container}@{storage_account}.dfs.core.windows.net"
+root = base_path
 fqn = f"{catalog}.{bronze_schema}.{table}"
 checkpoint = f"{root}/_checkpoints/{bronze_schema}/{table}"
 query_name = f"eventhub_{table}"
 
 spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {bronze_schema}")
+ensure_schema(catalog, bronze_schema, root)
 print(f"table={fqn}\ncheckpoint={checkpoint}\ntrigger={trigger_mode}")
 
 # COMMAND ----------
@@ -73,7 +75,7 @@ print(f"table={fqn}\ncheckpoint={checkpoint}\ntrigger={trigger_mode}")
 
 import re
 
-conn_str = dbutils.secrets.get(scope=secret_scope, key=secret_key)
+conn_str = get_secret(secret_scope, secret_key)  # clear error if the scope/key is missing in this workspace
 parts = dict(kv.split("=", 1) for kv in conn_str.split(";") if "=" in kv)
 endpoint_ns = re.sub(r"^sb://|\.servicebus\.windows\.net/?$", "", parts.get("Endpoint", ""))
 
@@ -213,12 +215,18 @@ import time
 #   200 (default) is far too many for a few partitions of Event Hubs traffic -> 8.
 # * RocksDB state store keeps the dedup keys off-heap, with changelog checkpointing; default HDFS-backed store
 #   holds everything in executor memory.
-spark.conf.set("spark.sql.shuffle.partitions", "8")
-spark.conf.set(
-    "spark.sql.streaming.stateStore.providerClass",
-    "com.databricks.sql.streaming.state.RocksDBStateStoreProvider",
-)
-spark.conf.set("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true")
+# On serverless compute these settings are managed by the platform (RocksDB + changelog checkpointing are the
+# default there, shuffle partitions are auto-tuned) and `spark.conf.set` raises CONFIG_NOT_AVAILABLE — tolerated.
+for _key, _val in [
+    ("spark.sql.shuffle.partitions", "8"),
+    ("spark.sql.streaming.stateStore.providerClass", "com.databricks.sql.streaming.state.RocksDBStateStoreProvider"),
+    ("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true"),
+]:
+    try:
+        spark.conf.set(_key, _val)
+        print(f"set {_key} = {_val}")
+    except Exception as _err:
+        print(f"note: {_key} cannot be set on this compute (serverless manages it): {str(_err).splitlines()[0][:120]}")
 
 raw_stream = spark.readStream.format("kafka").options(**kafka_options).load()
 events = parse_events(raw_stream)
@@ -362,7 +370,7 @@ display(
 # MAGIC import json
 # MAGIC conn_with_entity = conn_str if "EntityPath=" in conn_str else f"{conn_str};EntityPath={eventhub_name}"
 # MAGIC eh_conf = {
-# MAGIC     "eventhubs.connectionString": sc._jvm.org.apache.spark.eventhubs.EventHubsUtils.encrypt(conn_with_entity),
+# MAGIC     "eventhubs.connectionString": sc._jvm.org.apache.spark.eventhubs.EventHubsUtils.encrypt(conn_with_entity),  # needs a classic single-user cluster: no JVM access (sc._jvm) on serverless
 # MAGIC     "eventhubs.consumerGroup": consumer_group,
 # MAGIC     "eventhubs.startingPosition": json.dumps({"offset": "-1", "seqNo": -1, "enqueuedTime": None, "isInclusive": True}),
 # MAGIC     "maxEventsPerTrigger": "5000",

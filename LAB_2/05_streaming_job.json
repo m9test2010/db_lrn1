@@ -1,6 +1,6 @@
 {
   "name": "lab2_ochube_bronze_streaming",
-  "description": "LAB 2: scheduled incremental ingestion (Auto Loader + Event Hub) with Trigger.AvailableNow. Each run drains the backlog and the job cluster is released -> no 24/7 cluster cost.",
+  "description": "LAB 2: scheduled incremental ingestion (Auto Loader + Event Hub) with Trigger.AvailableNow on serverless job compute. Each run drains the backlog and releases the compute -> no 24/7 cluster cost.",
   "tags": {
     "lab": "lab2",
     "owner": "ochube",
@@ -17,51 +17,23 @@
     "enabled": true
   },
   "email_notifications": {
-    "on_failure": ["<user@domain>"],
+    "on_failure": [
+      "ochube@softserve.academy"
+    ],
     "no_alert_for_skipped_runs": true
   },
-  "job_clusters": [
-    {
-      "job_cluster_key": "lab2_small_job_cluster",
-      "new_cluster": {
-        "spark_version": "15.4.x-scala2.12",
-        "node_type_id": "Standard_DS3_v2",
-        "num_workers": 0,
-        "data_security_mode": "SINGLE_USER",
-        "runtime_engine": "STANDARD",
-        "spark_conf": {
-          "spark.databricks.cluster.profile": "singleNode",
-          "spark.master": "local[*, 4]",
-          "spark.sql.shuffle.partitions": "8",
-          "spark.databricks.delta.optimizeWrite.enabled": "true",
-          "spark.databricks.delta.autoCompact.enabled": "true"
-        },
-        "custom_tags": {
-          "ResourceClass": "SingleNode",
-          "lab": "lab2"
-        },
-        "azure_attributes": {
-          "availability": "SPOT_WITH_FALLBACK_AZURE",
-          "first_on_demand": 1,
-          "spot_bid_max_price": -1
-        }
-      }
-    }
-  ],
   "tasks": [
     {
       "task_key": "autoloader_bronze_orders",
       "description": "Auto Loader: landing/retail_org/orders -> ochube_bronze.orders_autoloader (availableNow)",
-      "job_cluster_key": "lab2_small_job_cluster",
       "notebook_task": {
-        "notebook_path": "/Workspace/Users/<user@domain>/db_lrn1/LAB_2/01_autoloader_ingest",
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_2/01_autoloader_ingest",
         "source": "WORKSPACE",
         "base_parameters": {
-          "catalog": "dbr_retraining_ua6028",
+          "catalog": "dbr_retraining_ua6028_1",
           "bronze_schema": "ochube_bronze",
           "table": "orders_autoloader",
-          "storage_account": "datalakeua6028dbx",
-          "container": "ochube",
+          "base_path": "abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube",
           "landing_path": "landing/retail_org/orders",
           "file_format": "csv",
           "trigger_mode": "availableNow",
@@ -77,16 +49,14 @@
     {
       "task_key": "eventhub_bronze_events",
       "description": "Event Hub (Kafka protocol) -> ochube_bronze.events (availableNow)",
-      "job_cluster_key": "lab2_small_job_cluster",
       "notebook_task": {
-        "notebook_path": "/Workspace/Users/<user@domain>/db_lrn1/LAB_2/04_eventhub_consumer",
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_2/04_eventhub_consumer",
         "source": "WORKSPACE",
         "base_parameters": {
-          "catalog": "dbr_retraining_ua6028",
+          "catalog": "dbr_retraining_ua6028_1",
           "bronze_schema": "ochube_bronze",
           "table": "events",
-          "storage_account": "datalakeua6028dbx",
-          "container": "ochube",
+          "base_path": "abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube",
           "secret_scope": "ochube-kv-scope",
           "secret_key": "eventhub-connection-string",
           "eventhub_namespace": "<cohort-namespace>",
@@ -103,5 +73,6 @@
       "min_retry_interval_millis": 30000,
       "retry_on_timeout": false
     }
-  ]
+  ],
+  "performance_target": "STANDARD"
 }

@@ -28,17 +28,20 @@
 
 # COMMAND ----------
 
+# MAGIC %run ./config
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Parameters
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("bronze_schema", "ochube_bronze", "Bronze schema")
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("bronze_schema", BRONZE_SCHEMA, "Bronze schema")
 dbutils.widgets.text("table", "orders_autoloader", "Bronze table (addNewColumns)")
 dbutils.widgets.text("rescue_table", "orders_autoloader_rescue", "Bronze table (rescue mode)")
-dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
-dbutils.widgets.text("container", "ochube", "Container")
+dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
 dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative)")
 dbutils.widgets.dropdown("file_format", "csv", ["csv", "json"], "File format (00 writes csv)")
 dbutils.widgets.dropdown("trigger_mode", "availableNow", ["availableNow", "once", "processingTime"], "Trigger")
@@ -51,8 +54,7 @@ catalog = dbutils.widgets.get("catalog")
 bronze_schema = dbutils.widgets.get("bronze_schema")
 table = dbutils.widgets.get("table")
 rescue_table = dbutils.widgets.get("rescue_table")
-storage_account = dbutils.widgets.get("storage_account")
-container = dbutils.widgets.get("container")
+base_path = dbutils.widgets.get("base_path").rstrip("/")
 landing_path = dbutils.widgets.get("landing_path").strip("/")
 file_format = dbutils.widgets.get("file_format")
 trigger_mode = dbutils.widgets.get("trigger_mode")
@@ -61,7 +63,7 @@ run_seconds = int(dbutils.widgets.get("run_seconds"))
 max_files_per_trigger = int(dbutils.widgets.get("max_files_per_trigger"))
 run_rescue_demo = dbutils.widgets.get("run_rescue_demo") == "true"
 
-root = f"abfss://{container}@{storage_account}.dfs.core.windows.net"
+root = base_path
 landing_root = f"{root}/{landing_path}"
 
 
@@ -78,7 +80,7 @@ main_t = table_paths(table)
 rescue_t = table_paths(rescue_table)
 
 spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {bronze_schema}")
+ensure_schema(catalog, bronze_schema, root)
 
 print(f"landing_root   = {landing_root}")
 print(f"main table     = {main_t}")

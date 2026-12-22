@@ -34,16 +34,19 @@
 
 # COMMAND ----------
 
+# MAGIC %run ./config
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Parameters
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("bronze_schema", "ochube_bronze", "Bronze schema")
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("bronze_schema", BRONZE_SCHEMA, "Bronze schema")
 dbutils.widgets.text("table", "orders_autoloader", "Bronze table")
-dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
-dbutils.widgets.text("container", "ochube", "Container")
+dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
 dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative)")
 dbutils.widgets.dropdown("file_format", "csv", ["csv", "json"], "File format")
 dbutils.widgets.dropdown("reload_mode", "keep", ["keep", "reset_checkpoint_only", "full_reload", "backfill"], "Reload mode")
@@ -53,15 +56,14 @@ dbutils.widgets.text("max_files_per_trigger", "250", "cloudFiles.maxFilesPerTrig
 catalog = dbutils.widgets.get("catalog")
 bronze_schema = dbutils.widgets.get("bronze_schema")
 table = dbutils.widgets.get("table")
-storage_account = dbutils.widgets.get("storage_account")
-container = dbutils.widgets.get("container")
+base_path = dbutils.widgets.get("base_path").rstrip("/")
 landing_path = dbutils.widgets.get("landing_path").strip("/")
 file_format = dbutils.widgets.get("file_format")
 reload_mode = dbutils.widgets.get("reload_mode")
 table_reset = dbutils.widgets.get("table_reset")
 max_files_per_trigger = int(dbutils.widgets.get("max_files_per_trigger"))
 
-root = f"abfss://{container}@{storage_account}.dfs.core.windows.net"
+root = base_path
 landing_root = f"{root}/{landing_path}"
 fqn = f"{catalog}.{bronze_schema}.{table}"
 checkpoint = f"{root}/_checkpoints/{bronze_schema}/{table}"
@@ -69,6 +71,7 @@ schema_location = f"{root}/_schemas/{bronze_schema}/{table}"
 query_name = f"autoloader_{table}"
 
 spark.sql(f"USE CATALOG {catalog}")
+ensure_schema(catalog, bronze_schema, root)
 print(f"table={fqn}\ncheckpoint={checkpoint}\nschema_location={schema_location}\nreload_mode={reload_mode}")
 
 # COMMAND ----------

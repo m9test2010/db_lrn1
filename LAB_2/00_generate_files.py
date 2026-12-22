@@ -3,7 +3,7 @@
 # MAGIC # LAB 2 / 00 — Landing files from the UCI *Online Retail* datasets
 # MAGIC
 # MAGIC Real transactional data of a UK online retailer, split into ~900–1000 small **daily CSV files** in the landing
-# MAGIC zone of the personal `ochube` container, in five *waves*. Waves are ordered so that Auto Loader meets the
+# MAGIC zone of the lab storage base (`…/ochube/landing`), in five *waves*. Waves are ordered so that Auto Loader meets the
 # MAGIC **old** column names first and the **new** ones later (schema evolution), then an added column and bad-typed values.
 # MAGIC
 # MAGIC | Source (UCI, CC BY 4.0) | Period | Columns |
@@ -22,7 +22,7 @@
 # MAGIC \* one file per invoice day, days with more than `rows_per_file` rows are chunked (`…_p2.csv`); the exact count
 # MAGIC is printed at the end (≈ 990 with the default `rows_per_file = 1500`).
 # MAGIC
-# MAGIC Paths (container `ochube`, storage `datalakeua6028dbx`):
+# MAGIC Paths (relative to the storage base from `config`, `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/`):
 # MAGIC `raw/online_retail/` — cached downloads (zip/xlsx) and a parquet copy per source; `landing/retail_org/orders/wave_0N/orders_w0N_<date>_pK.csv` — Auto Loader input.
 # MAGIC
 # MAGIC Attribution: Chen, D. (2015). *Online Retail* and (2019) *Online Retail II*, UCI Machine Learning Repository, CC BY 4.0.
@@ -37,23 +37,36 @@ dbutils.library.restartPython()
 
 # COMMAND ----------
 
+# MAGIC %run ./config
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Smoke test — storage reachable?
+# MAGIC Creates `_smoke_test/` under the base path and lists it. If this fails, fix the external location / grants
+# MAGIC before spending minutes on the download.
+
+# COMMAND ----------
+
+check_storage(BASE_PATH)
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Parameters
 
 # COMMAND ----------
 
-dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
-dbutils.widgets.text("container", "ochube", "Container")
-dbutils.widgets.text("raw_path", "raw/online_retail", "Raw cache path (relative to container)")
-dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative to container)")
+dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
+dbutils.widgets.text("raw_path", "raw/online_retail", "Raw cache path (relative to base)")
+dbutils.widgets.text("landing_path", "landing/retail_org/orders", "Landing path (relative to base)")
 dbutils.widgets.text("rows_per_file", "1500", "Max rows per file (days above are chunked)")
 dbutils.widgets.dropdown("wave", "1", ["1", "2", "3", "4", "5", "all"], "Wave to generate")
 dbutils.widgets.text("parallelism", "16", "Upload threads")
 dbutils.widgets.dropdown("reset_landing", "false", ["false", "true"], "Delete the whole landing folder first")
 dbutils.widgets.dropdown("reset_raw_cache", "false", ["false", "true"], "Re-download sources (ignore raw cache)")
 
-storage_account = dbutils.widgets.get("storage_account")
-container = dbutils.widgets.get("container")
+base_path = dbutils.widgets.get("base_path").rstrip("/")
 raw_path = dbutils.widgets.get("raw_path").strip("/")
 landing_path = dbutils.widgets.get("landing_path").strip("/")
 rows_per_file = int(dbutils.widgets.get("rows_per_file"))
@@ -62,7 +75,7 @@ parallelism = int(dbutils.widgets.get("parallelism"))
 reset_landing = dbutils.widgets.get("reset_landing") == "true"
 reset_raw_cache = dbutils.widgets.get("reset_raw_cache") == "true"
 
-root = f"abfss://{container}@{storage_account}.dfs.core.windows.net"
+root = base_path
 raw_root = f"{root}/{raw_path}"
 landing_root = f"{root}/{landing_path}"
 waves = [1, 2, 3, 4, 5] if wave_param == "all" else [int(wave_param)]

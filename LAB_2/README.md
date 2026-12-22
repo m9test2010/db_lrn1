@@ -1,8 +1,8 @@
 # LAB 2 — Incremental & streaming ingestion on Azure Databricks
 
-Builds on Lab 1 (ADLS Gen2 `datalakeua6028dbx`, container `ochube`, Unity Catalog external location
-`ochube_ext_loc`, schemas `ochube_bronze` / `ochube_silver` / `ochube_gold` in catalog `dbr_retraining_ua6028`,
-Key Vault-backed secret scope `ochube-kv-scope`).
+Builds on Lab 1, now in the course's new workspace (see *Workspace & configuration* below): catalog
+`dbr_retraining_ua6028_1`, schemas `ochube_bronze` / `ochube_silver` / `ochube_gold` (created on demand), storage
+base `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/`, serverless compute.
 
 Lab 2 adds two bronze ingestion paths:
 
@@ -12,26 +12,47 @@ Lab 2 adds two bronze ingestion paths:
 | events | cohort Azure Event Hub (Kafka endpoint) | `ochube_bronze.events` | `04_eventhub_consumer` |
 
 All notebooks are plain `.py` sources in Databricks notebook format (`# COMMAND ----------`, `# MAGIC %md`).
-Clone the repo as a Git folder (*Workspace → Repos → Add Repo*, branch `lab2`) or import them one by one.
-Every notebook is parameterised through widgets; defaults match the Lab 1 naming, so only the Event Hub
-namespace / name must be filled in.
+Clone the repo as a Git folder (*Workspace → Users → ochube@softserve.academy → Create → Git folder*, branch `lab2`)
+— the notebooks then live under `/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_2/`. Every notebook starts
+with `%run ./config` and is parameterised through widgets whose defaults come from `config.py`; only the Event Hub
+namespace / name (and the secret scope, once it exists) must be filled in.
+
+## Workspace & configuration
+
+| Item | Value | Where it is used |
+|------|-------|------------------|
+| Workspace | https://adb-7405608636763979.19.azuredatabricks.net/ | — |
+| User / Git folder | `ochube@softserve.academy`, `/Workspace/Users/ochube@softserve.academy/db_lrn1` | `05_streaming_job.json` notebook paths, failure e-mail |
+| Catalog | `dbr_retraining_ua6028_1` | `CATALOG` in `config.py`, widget `catalog` |
+| Schemas | `ochube_bronze` / `ochube_silver` / `ochube_gold` — **do not exist yet**; `01`, `02`, `04` call `ensure_schema()` (`CREATE SCHEMA IF NOT EXISTS … MANAGED LOCATION <base>/<schema>`, falls back to the catalog default storage) | `config.py` |
+| Storage base | `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/` under external location `dbr_retraining_ua6028_dl_1` (group `ua-6028-databricks`: READ/WRITE FILES, CREATE EXTERNAL TABLE, CREATE MANAGED STORAGE) | `BASE_PATH` in `config.py`, widget `base_path` |
+| Compute | serverless for notebooks and the job | `05_streaming_job.json` has no cluster spec; `04` tolerates non-settable Spark confs |
+| Secrets / Event Hub | scope `ochube-kv-scope`, key `eventhub-connection-string`, namespace + hub name — **not yet known in the new workspace**; widgets, `get_secret()` raises a readable error listing the visible scopes | `03`, `04`, `05` placeholders `<cohort-namespace>` / `<cohort-eventhub>` |
+
+**Renaming again = edit `LAB_2/config.py` only** (`CATALOG`, `BASE_PATH`, `USER_EMAIL`, `SECRET_SCOPE`), plus the
+literal values in `05_streaming_job.json` (jobs cannot `%run` a config, they pass `base_parameters`).
+`00` starts with a storage smoke test (`dbutils.fs.mkdirs` + `ls` on the base path) so a wrong grant shows up
+before any download.
 
 ## Layout
 
 ```
 LAB_2/
-├── 00_generate_files.py       UCI Online Retail -> ~990 daily CSV files in 5 waves (schema changes in waves 3-5)
+├── config.py                  shared constants (catalog, storage base, user, secret scope) + ensure_schema / check_storage / get_secret
+├── 00_generate_files.py       storage smoke test, UCI Online Retail -> ~990 daily CSV files in 5 waves (schema changes in waves 3-5)
 ├── 01_autoloader_ingest.py    Auto Loader -> bronze, addNewColumns + rescue, triggers, stats
 ├── 02_checkpoint_reload.py    keep / reset checkpoint / full reload / backfill + idempotent foreachBatch sink
 ├── 03_eventhub_producer.py    azure-eventhub SDK producer (synthetic orders or Wikipedia SSE)
 ├── 04_eventhub_consumer.py    Structured Streaming Kafka-protocol consumer -> bronze.events (dedup within watermark)
-├── 05_streaming_job.json      Jobs API 2.1 definition: scheduled availableNow run, small job cluster
+├── 05_streaming_job.json      Jobs API 2.1 definition: scheduled availableNow run on serverless job compute
 └── README.md
 ```
 
-Storage conventions under `abfss://ochube@datalakeua6028dbx.dfs.core.windows.net/`:
+Storage conventions under `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/` (`BASE_PATH`):
 
 ```
+_smoke_test/                                                 created by the smoke test in 00
+ochube_bronze/ (ochube_silver/, ochube_gold/)                managed location of each schema (ensure_schema)
 raw/online_retail/<zip>, parquet/<source>/data.parquet       cached source downloads (re-runs skip the download)
 landing/retail_org/orders/wave_0N/orders_w0N_<date>_pK.csv   Auto Loader input, one file per invoice day (chunked above rows_per_file)
 _checkpoints/ochube_bronze/<table>/                          one checkpoint per streaming sink
@@ -70,25 +91,29 @@ silver layer (Lab 3) to deal with.
 
 ## Prerequisites
 
-1. Lab 1 complete: external location covers the container root, you can `CREATE TABLE` in `ochube_bronze`.
-2. Secret `eventhub-connection-string` in Key Vault `kv-ochube-ua6028` (visible through scope `ochube-kv-scope`):
-   either a namespace-level or a hub-level SAS connection string with *Send* + *Listen*.
-   Check with `dbutils.secrets.list("ochube-kv-scope")`.
-3. Cohort Event Hub namespace and hub name (widgets `eventhub_namespace`, `eventhub_name`).
-4. Cluster: DBR 14.3 LTS+ (15.4 LTS used in the job). Single-user or shared access mode both work for
-   notebooks 00–04; the optional `azure-eventhubs-spark` connector needs single-user. `00` needs outbound
-   HTTPS to `archive.ics.uci.edu` (only when the Databricks dataset copy is not available) and installs
-   `openpyxl` with `%pip`.
+1. You are a member of `ua-6028-databricks`: `USE CATALOG dbr_retraining_ua6028_1` works and the smoke test in `00`
+   can create a folder under the storage base (external location `dbr_retraining_ua6028_dl_1`).
+2. Secret scope `ochube-kv-scope` with key `eventhub-connection-string` (namespace- or hub-level SAS string with
+   *Send* + *Listen*). Not yet created in the new workspace — until then `03`/`04` stop with a readable error
+   from `get_secret()`. Check with `dbutils.secrets.listScopes()` / `dbutils.secrets.list("ochube-kv-scope")`.
+3. Cohort Event Hub namespace and hub name (widgets `eventhub_namespace`, `eventhub_name`; placeholders in `05`).
+4. Compute: **serverless** (notebooks and job). Everything in `00`–`04` uses only serverless-available APIs
+   (`spark`, `dbutils.fs/secrets/widgets`, `%pip`, `%run`, Structured Streaming with `availableNow`);
+   `04` only *tries* to set the state-store confs and prints a note when the platform manages them. The optional
+   `azure-eventhubs-spark` connector (JVM access) needs a classic single-user cluster and is documentation only.
+   `00` needs outbound HTTPS to `archive.ics.uci.edu` (only when the Databricks dataset copy is not available) and
+   installs `openpyxl` with `%pip`.
 
 ## Step-by-step run (Databricks Repos, branch `lab2`)
 
-Attach every notebook to the same all-purpose cluster (set auto-termination to 10–15 min). Durations are for
-a single-node `Standard_DS3_v2`.
+Attach every notebook to *Serverless*. Durations are rough (serverless scales the batches; the first run of `00`
+also pays for the `%pip install`).
 
 | # | Notebook, widgets | What happens | Expect | Time |
 |---|-------------------|--------------|--------|------|
+| 0 | `00_generate_files` — run the first cells up to the **smoke test** | `%pip install openpyxl`, `%run ./config`, `check_storage()` | `[config] storage OK: abfss://unity-catalog@…/ochube` and a listing (initially only `_smoke_test`) — if it raises, fix the external location grants first | 1 min |
 | 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`, `parallelism=16`). First run only: the sources are downloaded and cached | `/databricks-datasets` CSV → parquet cache; ~230 files in `wave_01/` | verification cell lists `wave_01` with ~230 files; header of the sample file is the OLD one | 2–4 min (first run), 1 min after |
-| 2 | `01_autoloader_ingest` — defaults (`trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true`) | table `orders_autoloader` created; 3 micro-batches (100/100/~30 files); rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
+| 2 | `01_autoloader_ingest` — defaults (`trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true`) | schema `ochube_bronze` created (`ensure_schema`), table `orders_autoloader` created; 3 micro-batches (100/100/~30 files); rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
 | 3 | `00` `wave=2` → `01` | +~200 files, no schema change | 2 more batches, `files` per wave = ~230 / ~200, no restart | 1 + 2 min |
 | 4 | `00` `wave=3` → `01` | first batch fails with `UnknownFieldException`, the notebook restarts the query once | columns `Invoice`, `Price`, `Customer_ID` appear; for waves 1–2 they are NULL, for wave 3 `InvoiceNo`/`UnitPrice`/`CustomerID` are NULL. Rescue table: `rescued_Invoice` = rows of wave 3 | 1 + 3 min |
 | 5 | `00` `wave=4` → `01` | one more restart, `ingest_batch` added | `ingest_batch_not_null` = rows of wave 4 only | 1 + 3 min |
@@ -100,9 +125,9 @@ a single-node `Standard_DS3_v2`.
 | 11 | optional: `02` `reload_mode=backfill` | full directory listing instead of incremental | nothing new ingested, `files_ingested_twice` unchanged | 1–2 min |
 | 12 | optional: set `RUN_MERGE_DEMO = True` in the last cell of `02` | `foreachBatch` sink with `txnAppId`/`txnVersion` + insert-only MERGE into `orders_autoloader_merge` | `duplicate row_keys: 0`; deleting only `_checkpoints/…/orders_autoloader_merge` and re-running does not double the table | 5–8 min |
 | 13 | `03_eventhub_producer` — fill `eventhub_namespace`, `eventhub_name`; `events_total=5000` | 5 000 JSON envelopes (~1 % exact duplicates) | `DONE sent=5000 failed=0` | 2 min |
-| 14 | `04_eventhub_consumer` — same hub widgets, defaults (`availableNow`, `dedupe=true`) | Kafka-protocol read → `ochube_bronze.events`, `dropDuplicatesWithinWatermark` on `event_id` | stats cell prints `stateOperators` with `numDroppedDuplicateRows ≈ 50`; result cell shows 0 duplicate `event_id` | 2–3 min |
+| 14 | `04_eventhub_consumer` — same hub widgets, defaults (`availableNow`, `dedupe=true`) | Kafka-protocol read → `ochube_bronze.events`, `dropDuplicatesWithinWatermark` on `event_id`; on serverless the conf cell prints `note: … cannot be set on this compute` — expected | stats cell prints `stateOperators` with `numDroppedDuplicateRows ≈ 50`; result cell shows 0 duplicate `event_id` | 2–3 min |
 | 15 | optional: `04` `trigger_mode=processingTime` + `03` running in a second tab | live micro-batches | `maxOffsetsBehindLatest` > 0 while the producer runs, then 0 | 2–3 min |
-| 16 | job from `05_streaming_job.json` (replace `<user@domain>`, `<cohort-namespace>`, `<cohort-eventhub>`), *Run now* | both tasks on a single-node job cluster | run succeeds, cluster terminated afterwards | 8–10 min |
+| 16 | job from `05_streaming_job.json` (replace `<cohort-namespace>`, `<cohort-eventhub>`), *Run now* | both tasks on serverless job compute | run succeeds, nothing left running | 5–8 min |
 
 Shortcut: `00` with `wave=all` (≈ 6–8 min) and a single `01` run show everything at once, but the evolution steps
 are easier to understand one wave at a time. To start over: `00` with `reset_landing=true` and `wave=all`, then
@@ -123,7 +148,7 @@ are easier to understand one wave at a time. To start over: `00` with `reset_lan
       `enqueued_at`, `ingested_at`, `load_date`; invalid JSON rows are kept with `is_valid=false`;
       `stateOperators` metrics show the dropped duplicates.
 - [ ] Job `lab2_ochube_bronze_streaming` exists, is scheduled every 30 min, finished at least one run, and
-      no all-purpose cluster is left running.
+      no compute is left running (serverless).
 
 ## Triggers
 
@@ -131,28 +156,31 @@ are easier to understand one wave at a time. To start over: `00` with `reset_lan
 |---------|-----------|--------------------|
 | `processingTime="0 seconds"` (**default** when no trigger is given) | next micro-batch starts as soon as the previous one ends | cluster runs 24/7 and polls the source continuously even when it is empty (directory listings / Kafka fetches are billed as API calls + cluster time); only for second-level latency |
 | `processingTime="10 seconds"` | micro-batch every N seconds, skipped if the previous one is still running | 24/7 cluster, but fewer empty polls; typical for a continuously running bronze stream |
-| `availableNow=True` | processes **everything available** at start in several rate-limited micro-batches (`maxFilesPerTrigger` / `maxOffsetsPerTrigger` respected) and **stops** | used in `05_streaming_job.json`: job cluster lives only for the backlog; latency = schedule interval + cluster start |
+| `availableNow=True` | processes **everything available** at start in several rate-limited micro-batches (`maxFilesPerTrigger` / `maxOffsetsPerTrigger` respected) and **stops** | used in `05_streaming_job.json`: serverless job compute lives only for the backlog; latency = schedule interval + start-up |
 | `once=True` | single micro-batch with the whole backlog, **ignores rate limits** → one huge batch, OOM/timeout risk; **deprecated since DBR 11.3** | kept in `01` only for comparison — use `availableNow` |
 | `continuous="1 second"` | experimental low-latency mode, no Delta sink, limited operators | not applicable to this lab |
 | Real-time mode (DBR 16.4+, `spark.databricks.streaming.realTimeMode.enabled`) | sub-second latency, update/append to Kafka-like sinks only, no Delta target, no stateful dedup | not applicable to bronze Delta ingestion |
 
 ## Scheduled job (`05_streaming_job.json`)
 
-Why `availableNow` on a schedule instead of a 24/7 stream: the job cluster is created, drains the backlog
+Why `availableNow` on a schedule instead of a 24/7 stream: serverless job compute is started, drains the backlog
 (files or offsets) and is released; between runs nothing is billed. Latency becomes "schedule interval +
-cluster start-up" (≈ 30 min + 4–5 min here) — acceptable for bronze. A continuous `processingTime` stream
+start-up" (≈ 30 min + < 1 min on serverless) — acceptable for bronze. A continuous `processingTime` stream
 would be the choice only for second-level latency requirements.
 
-Cost-related settings in the definition:
+Settings in the definition:
 
-- single-node job cluster (`num_workers: 0`, `Standard_DS3_v2`), spot with on-demand fallback for the driver;
+- **serverless compute**: no `job_clusters` / `new_cluster` in the JSON — tasks without a cluster reference run on
+  serverless job compute; `performance_target: STANDARD` (cheaper, slower start than `PERFORMANCE_OPTIMIZED`);
+  no `%pip` is needed by the two job notebooks, so no `environment` spec is required;
 - `max_concurrent_runs: 1` + `queue` so a slow run never overlaps the next trigger;
 - `timeout_seconds` below the schedule interval, `max_retries: 2` (covers the `addNewColumns` restart);
-- job clusters terminate automatically when the run ends — `autotermination_minutes` exists only for
-  all-purpose clusters; if you run the notebooks interactively, set it to 10–15 min on that cluster.
+- `base_parameters` carry `catalog` and `base_path` explicitly (a job cannot `%run` `config.py` for its parameters —
+  the notebooks still `%run` it for the helper functions).
 
-Before creating the job replace `<user@domain>` in the notebook paths and `<cohort-namespace>` /
-`<cohort-eventhub>` in the base parameters.
+Notebook paths and the failure e-mail already point to `ochube@softserve.academy`; before creating the job replace
+`<cohort-namespace>` / `<cohort-eventhub>` in the base parameters of the `eventhub_bronze_events` task (or remove
+that task until the Event Hub is known).
 
 Create via CLI (Databricks CLI ≥ 0.2xx):
 
@@ -165,7 +193,7 @@ databricks jobs reset --job-id <id> --json @LAB_2/05_streaming_job.json
 ```
 
 Create via UI: *Workflows → Create job → "..." → Edit as JSON* and paste the file, or add the two notebook
-tasks manually with the same base parameters, pick *Job cluster → Single node*, set the schedule
+tasks manually with the same base parameters, leave *Compute = Serverless*, set the schedule
 (every 30 min, Europe/Kiev) and the failure e-mail.
 
 ## Semantics: exactly-once vs at-least-once, checkpointing, fault tolerance
@@ -221,6 +249,10 @@ purpose in *file-notification* mode (lost notifications) and has no effect in li
 
 | Symptom | Cause / fix |
 |---------|-------------|
+| smoke test in `00` raises `Storage base … is not accessible` | you are not in `ua-6028-databricks`, or external location `dbr_retraining_ua6028_dl_1` does not cover `…/unity-catalog/ochube/` — check *Catalog → External Data → External Locations → Permissions* |
+| `03`/`04` raise `Secret 'eventhub-connection-string' in scope 'ochube-kv-scope' is not available` | the scope does not exist yet in the new workspace — create it (Key Vault-backed or Databricks-backed) and add the key, or change the `secret_scope`/`secret_key` widgets |
+| `04` prints `note: spark.sql.shuffle.partitions cannot be set on this compute` | expected on serverless; state-store settings are platform-managed |
+| `ensure_schema` prints `MANAGED LOCATION not accepted` | the group lacks CREATE MANAGED STORAGE on the external location; schema is created in the catalog default storage — harmless for the lab |
 | `00` fails downloading from `archive.ics.uci.edu` | cluster has no outbound internet; upload the two UCI zips manually to `raw/online_retail/` (names `online_retail.zip`, `online_retail_ii.zip`) and rerun |
 | `00` slow on wave 3/4 | xlsx parsing of Online Retail II takes 3–5 min the first time; the parquet cache makes later waves fast |
 | `UnknownFieldException` and the run stops | expected in `addNewColumns`; rerun (notebook does it automatically, jobs via retry) |
@@ -230,7 +262,7 @@ purpose in *file-notification* mode (lost notifications) and has no effect in li
 | Kafka `SaslAuthenticationException` | wrong secret, missing *Listen* right, or namespace widget ≠ connection-string namespace |
 | Kafka timeout on connect | port 9093 blocked from the cluster VNet, or Basic-tier namespace (no Kafka endpoint) |
 | `_rescued_data` always NULL in wave 5 | `cloudFiles.inferColumnTypes` not set → everything is STRING and nothing is rescued |
-| `04` fails with "number of state partitions changed" | `spark.sql.shuffle.partitions` differs from the value frozen into the checkpoint — keep 8 or start a new checkpoint |
+| `04` fails with "number of state partitions changed" | `spark.sql.shuffle.partitions` differs from the value frozen into the checkpoint (e.g. checkpoint created on a classic cluster with 8, now serverless) — start a new checkpoint |
 | schema differs after `full_reload` | expected — re-inference samples current files, see `02` idempotency note 3 |
 
 ## Lab 3 compatibility note
