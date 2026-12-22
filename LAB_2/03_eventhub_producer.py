@@ -155,10 +155,12 @@ def synthetic_events(rng: random.Random) -> Iterator[dict]:
             open_orders.append(order)
             event_type = LIFECYCLE[0]
         payload = {k: v for k, v in order.items() if k != "stage"}
-        # Occasionally emit an exact duplicate (same event_id) to let the consumer demonstrate dedup.
-        yield envelope(event_type, "synthetic", payload)
+        # ~1 % exact duplicates (same event_id AND same event_ts — the *same* envelope object is sent twice), which is
+        # what an at-least-once producer retry looks like; the consumer dedups them by event_id within a watermark.
+        evt = envelope(event_type, "synthetic", payload)
+        yield evt
         if rng.random() < 0.01:
-            yield envelope(event_type, "synthetic", payload)
+            yield evt
 
 
 def wikipedia_events() -> Iterator[dict]:

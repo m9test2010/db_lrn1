@@ -191,9 +191,12 @@ def parse_events(raw_df):
         .withColumn("load_date", F.current_date())
     )
     if dedupe:
-        # Producer sends ~1 % exact duplicates. Watermark bounds the dedup state so it does not grow forever;
-        # events arriving >10 min after their enqueue time may still duplicate -> final dedup belongs in silver.
-        df = df.withWatermark("enqueued_at", "10 minutes").dropDuplicates(["event_id"])
+        # Producer retries send the *same* envelope twice (~1 %). `dropDuplicatesWithinWatermark` keeps one row per
+        # event_id for as long as the watermark allows (state is purged once the event time is older than the
+        # watermark). Unlike `dropDuplicates`, the event-time column does NOT have to be part of the key, so two copies
+        # with slightly different enqueue timestamps are still recognised as duplicates. Anything later than 10 min is
+        # a silver-layer problem, not a bronze one.
+        df = df.withWatermark("enqueued_at", "10 minutes").dropDuplicatesWithinWatermark(["event_id"])
     return df
 
 # COMMAND ----------
@@ -204,6 +207,18 @@ def parse_events(raw_df):
 # COMMAND ----------
 
 import time
+
+# Stateful operator (dedup) settings — set BEFORE the query starts, they are frozen into the checkpoint:
+# * shuffle.partitions = number of state store partitions; cannot be changed later without a new checkpoint.
+#   200 (default) is far too many for a few partitions of Event Hubs traffic -> 8.
+# * RocksDB state store keeps the dedup keys off-heap, with changelog checkpointing; default HDFS-backed store
+#   holds everything in executor memory.
+spark.conf.set("spark.sql.shuffle.partitions", "8")
+spark.conf.set(
+    "spark.sql.streaming.stateStore.providerClass",
+    "com.databricks.sql.streaming.state.RocksDBStateStoreProvider",
+)
+spark.conf.set("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true")
 
 raw_stream = spark.readStream.format("kafka").options(**kafka_options).load()
 events = parse_events(raw_stream)
@@ -233,6 +248,8 @@ print("lastProgress:", query.lastProgress)
 # MAGIC ## Streaming stats
 # MAGIC Kafka source progress carries per-partition `startOffset`/`endOffset` and lag metrics
 # MAGIC (`avgOffsetsBehindLatest`, `maxOffsetsBehindLatest`, `minOffsetsBehindLatest`).
+# MAGIC `stateOperators` shows the dedup state: `numRowsTotal` (keys kept), `numRowsUpdated`,
+# MAGIC `numRowsDroppedByWatermark` (late events), and `customMetrics.numDroppedDuplicateRows` plus RocksDB memory/size metrics.
 
 # COMMAND ----------
 
@@ -240,13 +257,28 @@ import json
 
 for p in query.recentProgress:
     src = p["sources"][0] if p.get("sources") else {}
+    state_ops = [
+        {
+            "operatorName": so.get("operatorName"),
+            "numRowsTotal": so.get("numRowsTotal"),
+            "numRowsUpdated": so.get("numRowsUpdated"),
+            "numRowsRemoved": so.get("numRowsRemoved"),
+            "numRowsDroppedByWatermark": so.get("numRowsDroppedByWatermark"),
+            "numDroppedDuplicateRows": (so.get("customMetrics") or {}).get("numDroppedDuplicateRows"),
+            "memoryUsedBytes": so.get("memoryUsedBytes"),
+            "rocksdbTotalMemoryUsage": (so.get("customMetrics") or {}).get("rocksdbTotalMemoryUsage"),
+        }
+        for so in p.get("stateOperators", [])
+    ]
     print(json.dumps({
         "batchId": p["batchId"],
         "numInputRows": p["numInputRows"],
         "triggerExecution_ms": p["durationMs"].get("triggerExecution"),
+        "watermark": p.get("eventTime", {}).get("watermark"),
         "startOffset": src.get("startOffset"),
         "endOffset": src.get("endOffset"),
         "metrics": src.get("metrics"),
+        "stateOperators": state_ops,
     }))
 
 # COMMAND ----------
