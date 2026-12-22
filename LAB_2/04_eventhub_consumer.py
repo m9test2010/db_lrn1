@@ -13,21 +13,24 @@
 
 # COMMAND ----------
 
+# MAGIC %run ./config
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Parameters
 
 # COMMAND ----------
 
-dbutils.widgets.text("secret_scope", "ochube-kv-scope", "Secret scope")
-dbutils.widgets.text("secret_key", "eventhub-connection-string", "Secret key (EH connection string)")
+dbutils.widgets.text("secret_scope", SECRET_SCOPE, "Secret scope")
+dbutils.widgets.text("secret_key", SECRET_KEY, "Secret key (EH connection string)")
 dbutils.widgets.text("eventhub_namespace", "", "Event Hub namespace (without .servicebus.windows.net)")
 dbutils.widgets.text("eventhub_name", "", "Event Hub name")
 dbutils.widgets.text("consumer_group", "$Default", "Consumer group (kafka.group.id)")
-dbutils.widgets.text("catalog", "dbr_retraining_ua6028", "Catalog")
-dbutils.widgets.text("bronze_schema", "ochube_bronze", "Bronze schema")
+dbutils.widgets.text("catalog", CATALOG, "Catalog")
+dbutils.widgets.text("bronze_schema", BRONZE_SCHEMA, "Bronze schema")
 dbutils.widgets.text("table", "events", "Bronze table")
-dbutils.widgets.text("storage_account", "datalakeua6028dbx", "Storage account")
-dbutils.widgets.text("container", "ochube", "Container")
+dbutils.widgets.text("base_path", BASE_PATH, "Storage base path (abfss://...)")
 dbutils.widgets.dropdown("starting_offsets", "earliest", ["earliest", "latest"], "startingOffsets (first run only)")
 dbutils.widgets.dropdown("trigger_mode", "availableNow", ["availableNow", "processingTime"], "Trigger")
 dbutils.widgets.text("processing_time", "10 seconds", "processingTime interval")
@@ -43,8 +46,7 @@ consumer_group = dbutils.widgets.get("consumer_group")
 catalog = dbutils.widgets.get("catalog")
 bronze_schema = dbutils.widgets.get("bronze_schema")
 table = dbutils.widgets.get("table")
-storage_account = dbutils.widgets.get("storage_account")
-container = dbutils.widgets.get("container")
+base_path = dbutils.widgets.get("base_path").rstrip("/")
 starting_offsets = dbutils.widgets.get("starting_offsets")
 trigger_mode = dbutils.widgets.get("trigger_mode")
 processing_time = dbutils.widgets.get("processing_time")
@@ -52,13 +54,13 @@ run_seconds = int(dbutils.widgets.get("run_seconds"))
 max_offsets_per_trigger = int(dbutils.widgets.get("max_offsets_per_trigger"))
 dedupe = dbutils.widgets.get("dedupe") == "true"
 
-root = f"abfss://{container}@{storage_account}.dfs.core.windows.net"
+root = base_path
 fqn = f"{catalog}.{bronze_schema}.{table}"
 checkpoint = f"{root}/_checkpoints/{bronze_schema}/{table}"
 query_name = f"eventhub_{table}"
 
 spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {bronze_schema}")
+ensure_schema(catalog, bronze_schema, root)
 print(f"table={fqn}\ncheckpoint={checkpoint}\ntrigger={trigger_mode}")
 
 # COMMAND ----------
@@ -73,7 +75,7 @@ print(f"table={fqn}\ncheckpoint={checkpoint}\ntrigger={trigger_mode}")
 
 import re
 
-conn_str = dbutils.secrets.get(scope=secret_scope, key=secret_key)
+conn_str = get_secret(secret_scope, secret_key)  # clear error if the scope/key is missing in this workspace
 parts = dict(kv.split("=", 1) for kv in conn_str.split(";") if "=" in kv)
 endpoint_ns = re.sub(r"^sb://|\.servicebus\.windows\.net/?$", "", parts.get("Endpoint", ""))
 
@@ -191,9 +193,12 @@ def parse_events(raw_df):
         .withColumn("load_date", F.current_date())
     )
     if dedupe:
-        # Producer sends ~1 % exact duplicates. Watermark bounds the dedup state so it does not grow forever;
-        # events arriving >10 min after their enqueue time may still duplicate -> final dedup belongs in silver.
-        df = df.withWatermark("enqueued_at", "10 minutes").dropDuplicates(["event_id"])
+        # Producer retries send the *same* envelope twice (~1 %). `dropDuplicatesWithinWatermark` keeps one row per
+        # event_id for as long as the watermark allows (state is purged once the event time is older than the
+        # watermark). Unlike `dropDuplicates`, the event-time column does NOT have to be part of the key, so two copies
+        # with slightly different enqueue timestamps are still recognised as duplicates. Anything later than 10 min is
+        # a silver-layer problem, not a bronze one.
+        df = df.withWatermark("enqueued_at", "10 minutes").dropDuplicatesWithinWatermark(["event_id"])
     return df
 
 # COMMAND ----------
@@ -204,6 +209,24 @@ def parse_events(raw_df):
 # COMMAND ----------
 
 import time
+
+# Stateful operator (dedup) settings — set BEFORE the query starts, they are frozen into the checkpoint:
+# * shuffle.partitions = number of state store partitions; cannot be changed later without a new checkpoint.
+#   200 (default) is far too many for a few partitions of Event Hubs traffic -> 8.
+# * RocksDB state store keeps the dedup keys off-heap, with changelog checkpointing; default HDFS-backed store
+#   holds everything in executor memory.
+# On serverless compute these settings are managed by the platform (RocksDB + changelog checkpointing are the
+# default there, shuffle partitions are auto-tuned) and `spark.conf.set` raises CONFIG_NOT_AVAILABLE — tolerated.
+for _key, _val in [
+    ("spark.sql.shuffle.partitions", "8"),
+    ("spark.sql.streaming.stateStore.providerClass", "com.databricks.sql.streaming.state.RocksDBStateStoreProvider"),
+    ("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true"),
+]:
+    try:
+        spark.conf.set(_key, _val)
+        print(f"set {_key} = {_val}")
+    except Exception as _err:
+        print(f"note: {_key} cannot be set on this compute (serverless manages it): {str(_err).splitlines()[0][:120]}")
 
 raw_stream = spark.readStream.format("kafka").options(**kafka_options).load()
 events = parse_events(raw_stream)
@@ -233,6 +256,8 @@ print("lastProgress:", query.lastProgress)
 # MAGIC ## Streaming stats
 # MAGIC Kafka source progress carries per-partition `startOffset`/`endOffset` and lag metrics
 # MAGIC (`avgOffsetsBehindLatest`, `maxOffsetsBehindLatest`, `minOffsetsBehindLatest`).
+# MAGIC `stateOperators` shows the dedup state: `numRowsTotal` (keys kept), `numRowsUpdated`,
+# MAGIC `numRowsDroppedByWatermark` (late events), and `customMetrics.numDroppedDuplicateRows` plus RocksDB memory/size metrics.
 
 # COMMAND ----------
 
@@ -240,13 +265,28 @@ import json
 
 for p in query.recentProgress:
     src = p["sources"][0] if p.get("sources") else {}
+    state_ops = [
+        {
+            "operatorName": so.get("operatorName"),
+            "numRowsTotal": so.get("numRowsTotal"),
+            "numRowsUpdated": so.get("numRowsUpdated"),
+            "numRowsRemoved": so.get("numRowsRemoved"),
+            "numRowsDroppedByWatermark": so.get("numRowsDroppedByWatermark"),
+            "numDroppedDuplicateRows": (so.get("customMetrics") or {}).get("numDroppedDuplicateRows"),
+            "memoryUsedBytes": so.get("memoryUsedBytes"),
+            "rocksdbTotalMemoryUsage": (so.get("customMetrics") or {}).get("rocksdbTotalMemoryUsage"),
+        }
+        for so in p.get("stateOperators", [])
+    ]
     print(json.dumps({
         "batchId": p["batchId"],
         "numInputRows": p["numInputRows"],
         "triggerExecution_ms": p["durationMs"].get("triggerExecution"),
+        "watermark": p.get("eventTime", {}).get("watermark"),
         "startOffset": src.get("startOffset"),
         "endOffset": src.get("endOffset"),
         "metrics": src.get("metrics"),
+        "stateOperators": state_ops,
     }))
 
 # COMMAND ----------
@@ -330,7 +370,7 @@ display(
 # MAGIC import json
 # MAGIC conn_with_entity = conn_str if "EntityPath=" in conn_str else f"{conn_str};EntityPath={eventhub_name}"
 # MAGIC eh_conf = {
-# MAGIC     "eventhubs.connectionString": sc._jvm.org.apache.spark.eventhubs.EventHubsUtils.encrypt(conn_with_entity),
+# MAGIC     "eventhubs.connectionString": sc._jvm.org.apache.spark.eventhubs.EventHubsUtils.encrypt(conn_with_entity),  # needs a classic single-user cluster: no JVM access (sc._jvm) on serverless
 # MAGIC     "eventhubs.consumerGroup": consumer_group,
 # MAGIC     "eventhubs.startingPosition": json.dumps({"offset": "-1", "seqNo": -1, "enqueuedTime": None, "isInclusive": True}),
 # MAGIC     "maxEventsPerTrigger": "5000",

@@ -27,13 +27,17 @@ dbutils.library.restartPython()
 
 # COMMAND ----------
 
+# MAGIC %run ./config
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Parameters
 
 # COMMAND ----------
 
-dbutils.widgets.text("secret_scope", "ochube-kv-scope", "Secret scope")
-dbutils.widgets.text("secret_key", "eventhub-connection-string", "Secret key (EH connection string)")
+dbutils.widgets.text("secret_scope", SECRET_SCOPE, "Secret scope")
+dbutils.widgets.text("secret_key", SECRET_KEY, "Secret key (EH connection string)")
 dbutils.widgets.text("eventhub_namespace", "", "Event Hub namespace (without .servicebus.windows.net)")
 dbutils.widgets.text("eventhub_name", "", "Event Hub name")
 dbutils.widgets.dropdown("source", "synthetic", ["synthetic", "wikipedia"], "Event source")
@@ -70,7 +74,7 @@ SCHEMA_VERSION = 1
 
 import re
 
-conn_str = dbutils.secrets.get(scope=secret_scope, key=secret_key)
+conn_str = get_secret(secret_scope, secret_key)  # clear error if the scope/key is missing in this workspace
 
 parts = dict(kv.split("=", 1) for kv in conn_str.split(";") if "=" in kv)
 endpoint_ns = re.sub(r"^sb://|\.servicebus\.windows\.net/?$", "", parts.get("Endpoint", ""))
@@ -155,10 +159,12 @@ def synthetic_events(rng: random.Random) -> Iterator[dict]:
             open_orders.append(order)
             event_type = LIFECYCLE[0]
         payload = {k: v for k, v in order.items() if k != "stage"}
-        # Occasionally emit an exact duplicate (same event_id) to let the consumer demonstrate dedup.
-        yield envelope(event_type, "synthetic", payload)
+        # ~1 % exact duplicates (same event_id AND same event_ts — the *same* envelope object is sent twice), which is
+        # what an at-least-once producer retry looks like; the consumer dedups them by event_id within a watermark.
+        evt = envelope(event_type, "synthetic", payload)
+        yield evt
         if rng.random() < 0.01:
-            yield envelope(event_type, "synthetic", payload)
+            yield evt
 
 
 def wikipedia_events() -> Iterator[dict]:
