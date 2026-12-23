@@ -112,7 +112,8 @@ WAVES = {
 
 SOURCES = {
     "online_retail": dict(
-        dbfs_csv="/databricks-datasets/online_retail/data-001/data.csv",
+        # The Databricks sample can contain only a subset of the dataset. Use UCI for all waves.
+        dbfs_csv=None,
         uci_zip="https://archive.ics.uci.edu/static/public/352/online+retail.zip",
         xlsx_member="Online Retail.xlsx", sheet=0,
     ),
@@ -128,10 +129,9 @@ SOURCES = {
 # MAGIC %md
 # MAGIC ## Source loading with a raw cache in the scratch volume
 # MAGIC
-# MAGIC Order of preference per source: parquet cache `<volume>/raw/online_retail/<source>.parquet` → `/databricks-datasets`
-# MAGIC CSV (Online Retail only; copied once into the volume with `dbutils.fs.cp`, latin-1 encoded) → UCI zip (downloaded
+# MAGIC Order of preference per source: parquet cache `<volume>/raw/online_retail/<source>.parquet` → UCI zip (downloaded
 # MAGIC with `urllib` straight into the volume, parsed with `pandas` + `openpyxl`; the 525k-row xlsx sheet takes ~3–5 min,
-# MAGIC which is exactly why the parquet cache exists).
+# MAGIC which is exactly why the parquet cache exists). Incomplete Online Retail caches are rebuilt from UCI.
 # MAGIC
 # MAGIC Why a **UC volume** and not `/tmp`: `pandas`/`open()`/`zipfile` need a POSIX path, `dbutils.fs` needs a
 # MAGIC DBFS-style path — `/Volumes/<catalog>/<schema>/<volume>/…` is both. On serverless compute `dbutils.fs` refuses
@@ -206,7 +206,10 @@ def load_source(source: str) -> pd.DataFrame:
 
     if os.path.exists(parquet_path) and not reset_raw_cache:
         print(f"[{source}] parquet cache hit: {parquet_path}")
-        return pd.read_parquet(parquet_path)
+        cached = pd.read_parquet(parquet_path)
+        if source != "online_retail" or cached["InvoiceDate"].max() >= pd.Timestamp("2011-12-01"):
+            return cached
+        print(f"[{source}] cache is incomplete (last date: {cached['InvoiceDate'].max()}); downloading full UCI dataset")
 
     if cfg["dbfs_csv"] and fs_exists(cfg["dbfs_csv"]):
         csv_path = f"{RAW}/{source}.csv"
@@ -307,6 +310,13 @@ for wave in waves:
     if cfg["source"] not in sources_cache:
         sources_cache[cfg["source"]] = load_source(cfg["source"])
     files = build_wave_files(sources_cache[cfg["source"]], wave, cfg, rows_per_file)
+    if not files:
+        dates = sources_cache[cfg["source"]]["InvoiceDate"]
+        raise ValueError(
+            f"wave_{wave:02d}: no rows for {cfg['date_from']} through {cfg['date_to']}; "
+            f"source {cfg['source']} has {len(dates)} rows, dates {dates.min()} through {dates.max()}. "
+            "Inspect the source and its parquet cache before retrying."
+        )
 
     wave_dir = f"{landing_root}/wave_{wave:02d}"
     staging_dir = f"{STAGING}/wave_{wave:02d}"
@@ -366,6 +376,12 @@ print(f"TOTAL files in landing: {len(listing)}")
 # COMMAND ----------
 
 for w in sorted(dbutils.fs.ls(landing_root), key=lambda f: f.name):
-    sample = next(f for f in dbutils.fs.ls(w.path) if f.name.endswith(".csv"))
+    if not w.isDir() or not w.name.startswith("wave_"):
+        continue
+    entries = dbutils.fs.ls(w.path)
+    sample = next((f for f in entries if f.name.endswith(".csv")), None)
+    if sample is None:
+        print(f"--- {w.name}: no CSV files directly in this folder; entries: {[f.name for f in entries]}")
+        continue
     print(f"--- {w.name}{sample.name}")
     print(dbutils.fs.head(sample.path, 400))

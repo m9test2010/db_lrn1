@@ -148,28 +148,27 @@ def run_ingest(extra_reader_options: dict | None = None):
     for k, v in (extra_reader_options or {}).items():
         reader = reader.option(k, v)
 
-    df = reader.load(landing_root)
-    for c in df.columns:  # `Customer ID` -> `Customer_ID` (Delta forbids spaces without column mapping)
-        if " " in c:
-            df = df.withColumnRenamed(c, c.replace(" ", "_"))
-    df = (
-        df.withColumn("source_file", F.col("_metadata.file_path"))
-        .withColumn("file_modification_time", F.col("_metadata.file_modification_time"))
-        .withColumn("ingested_at", F.current_timestamp())
-        .withColumn("load_date", F.current_date())
-    )
-
     for attempt in range(1, 6):  # restart loop for addNewColumns, same as in 01
-        q = (
-            df.writeStream.format("delta")
-            .option("checkpointLocation", checkpoint)
-            .option("mergeSchema", "true")
-            .outputMode("append")
-            .queryName(query_name)
-            .trigger(availableNow=True)
-            .toTable(fqn)
+        df = reader.load(landing_root)
+        for c in df.columns:
+            if " " in c:
+                df = df.withColumnRenamed(c, c.replace(" ", "_"))
+        df = (
+            df.withColumn("source_file", F.col("_metadata.file_path"))
+            .withColumn("file_modification_time", F.col("_metadata.file_modification_time"))
+            .withColumn("ingested_at", F.current_timestamp())
+            .withColumn("load_date", F.current_date())
         )
         try:
+            q = (
+                df.writeStream.format("delta")
+                .option("checkpointLocation", checkpoint)
+                .option("mergeSchema", "true")
+                .outputMode("append")
+                .queryName(query_name)
+                .trigger(availableNow=True)
+                .toTable(fqn)
+            )
             q.awaitTermination()
             return q
         except Exception as err:

@@ -174,7 +174,7 @@ def parse_events(raw_df):
         .withColumn("env", F.from_json("value_raw", envelope_schema))
         .select(
             "env.event_id", "env.event_type", "env.source", "env.producer", "env.schema_version",
-            F.to_timestamp("env.event_ts").alias("event_ts"),
+            F.expr("try_to_timestamp(env.event_ts)").alias("event_ts"),
             F.col("env.payload").alias("payload"),
             "value_raw", "kafka_key", "kafka_partition", "kafka_offset", "enqueued_at", "eventhub_name",
         )

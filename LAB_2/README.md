@@ -62,7 +62,6 @@ _schemas/ochube_bronze/<table>/                              Auto Loader schemaL
 Scratch volume `/Volumes/dbr_retraining_ua6028_1/ochube_bronze/lab2_scratch/`:
 
 ```
-raw/online_retail/online_retail.csv                         copy of /databricks-datasets/online_retail (latin-1)
 raw/online_retail/<uci zip>, *.xlsx                          UCI downloads (only when needed)
 raw/online_retail/<source>.parquet                           normalised parquet cache per source (re-runs skip download/parse)
 landing/wave_0N/                                             staging of one wave before the recursive dbutils.fs.cp to ADLS (deleted afterwards)
@@ -75,22 +74,22 @@ Real transactions of a UK-based online gift retailer (Chen, D., UCI Machine Lear
 
 | Source | Period used | Rows | Header |
 |--------|-------------|------|--------|
-| [Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) (UCI id 352; also shipped as `/databricks-datasets/online_retail/data-001/data.csv`) | 2010-12-01 … 2011-12-09 | 541 909 | `InvoiceNo,StockCode,Description,Quantity,InvoiceDate,UnitPrice,CustomerID,Country` (**OLD**) |
+| [Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) (UCI id 352) | 2010-12-01 … 2011-12-09 | 541 909 | `InvoiceNo,StockCode,Description,Quantity,InvoiceDate,UnitPrice,CustomerID,Country` (**OLD**) |
 | [Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii) (UCI id 502), xlsx sheet *Year 2009-2010* | 2009-12-01 … 2010-12-09 | 525 461 | `Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country` (**NEW**) |
 
-`00_generate_files` reads the sources with plain `pandas` (Databricks dataset copied into the scratch volume first,
-otherwise HTTP download of the UCI zip into the volume → `pandas.read_excel(engine="openpyxl")`), caches a parquet copy
+`00_generate_files` downloads the UCI zip into the scratch volume and reads it with
+`pandas.read_excel(engine="openpyxl")`, caches a parquet copy
 per source in the volume, and writes **one CSV per invoice day** (days above `rows_per_file=1500` rows are split into `_p1`, `_p2`, …):
 
 | Wave | Source rows | Header written | What Auto Loader sees | ≈ files |
 |------|-------------|----------------|-----------------------|---------|
-| `wave_01` | Online Retail 2010-12-01 … 2011-05-31 | OLD | baseline; schema inferred: `Quantity INT`, `UnitPrice DOUBLE`, `CustomerID INT`, `InvoiceDate TIMESTAMP` (hint) | ~230 |
-| `wave_02` | Online Retail 2011-06-01 … 2011-10-31 | OLD | nothing new — plain incremental load | ~200 |
+| `wave_01` | Online Retail 2010-12-01 … 2011-05-31 | OLD | baseline; schema inferred: `Quantity INT`, `UnitPrice DOUBLE`, `CustomerID INT`, `InvoiceDate TIMESTAMP` (hint) | 206 |
+| `wave_02` | Online Retail 2011-06-01 … 2011-10-31 | OLD | nothing new — plain incremental load | 210 |
 | `wave_03` | Online Retail II 2009-12-01 … 2010-05-31 | NEW | **renames** `InvoiceNo→Invoice`, `UnitPrice→Price`, `CustomerID→Customer ID` = 3 new columns (old ones NULL); `rescue` mode puts them into `_rescued_data` | ~220 |
 | `wave_04` | Online Retail II 2010-06-01 … 2010-12-09 | NEW + `ingest_batch` | **added column** `ingest_batch = "wave_04"` | ~230 |
-| `wave_05` | Online Retail 2011-11-01 … 2011-12-09 | NEW + `ingest_batch` | **bad types** derived from the real data: every 3rd file writes `Customer ID` as float text (`17850.0`), every 5th writes `Quantity ≥ 1000` with a thousands separator (`"1,200"`) → `_rescued_data` | ~110 |
+| `wave_05` | Online Retail 2011-11-01 … 2011-12-09 | NEW + `ingest_batch` | **bad types** derived from the real data: every 3rd file writes `Customer ID` as float text (`17850.0`), every 5th writes `Quantity ≥ 1000` with a thousands separator (`"1,200"`) → `_rescued_data` | 91 |
 
-Total ≈ 990 files / ≈ 770 000 rows (exact numbers are printed by the verification cell of `00`).
+Total is approximately 1.07 million rows across both full datasets; exact file and row counts are printed by `00`.
 Column `Customer ID` contains a space, which Delta does not accept without column mapping — the streams
 rename it to `Customer_ID` (`normalize_columns` in `01`/`02`).
 
@@ -112,7 +111,7 @@ silver layer (Lab 3) to deal with.
    `04` only *tries* to set the state-store confs and prints a note when the platform manages them. The optional
    `azure-eventhubs-spark` connector (JVM access) needs a classic single-user cluster and is documentation only.
    `00` is pure `pandas` + `dbutils.fs` on a UC volume (no `file:/tmp`, which serverless `dbutils.fs` refuses), needs
-   outbound HTTPS to `archive.ics.uci.edu` (only when the Databricks dataset copy is not available) and installs
+   outbound HTTPS to `archive.ics.uci.edu` on the first download and installs
    `openpyxl` with `%pip`.
 
 ## Step-by-step run (Databricks Repos, branch `lab2`)
@@ -123,7 +122,7 @@ also pays for the `%pip install`).
 | # | Notebook, widgets | What happens | Expect | Time |
 |---|-------------------|--------------|--------|------|
 | 0 | `00_generate_files` — run the first cells up to the **Parameters** cell | `%pip install openpyxl`, `%run ./config`, `check_storage()`, `ensure_volume()` | `[config] storage OK: abfss://unity-catalog@…/ochube` + listing, then `[config] scratch volume dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch -> /Volumes/…` — if either raises, fix the grants first | 1 min |
-| 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`). First run only: the sources are copied/downloaded and cached in the volume | `/databricks-datasets` CSV → volume → parquet cache; ~230 files staged in the volume and copied to `wave_01/` | verification cell lists `wave_01` with ~230 files; header of the sample file is the OLD one | 2–4 min (first run), 1 min after |
+| 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`). First run only: the source is downloaded and cached in the volume | UCI Excel → volume → parquet cache; files staged in the volume and copied to `wave_01/` | verification cell lists the files and shows the OLD header | Several minutes on the first run; faster with the cache |
 | 2 | `01_autoloader_ingest` — defaults (`trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true`) | schema `ochube_bronze` created (`ensure_schema`), table `orders_autoloader` created; 3 micro-batches (100/100/~30 files); rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
 | 3 | `00` `wave=2` → `01` | +~200 files, no schema change | 2 more batches, `files` per wave = ~230 / ~200, no restart | 1 + 2 min |
 | 4 | `00` `wave=3` → `01` | first batch fails with `UnknownFieldException`, the notebook restarts the query once | columns `Invoice`, `Price`, `Customer_ID` appear; for waves 1–2 they are NULL, for wave 3 `InvoiceNo`/`UnitPrice`/`CustomerID` are NULL. Rescue table: `rescued_Invoice` = rows of wave 3 | 1 + 3 min |
@@ -132,7 +131,7 @@ also pays for the `%pip install`).
 | 7 | optional: `01` `trigger_mode=processingTime`, `run_seconds=90` while `00` generates a wave (e.g. `reset_landing=false`, `wave=5` after deleting `wave_05/`) | continuous query, one batch per 10 s | progress JSON shows `numFilesOutstanding` dropping to 0, then empty batches | 2 min |
 | 8 | `02_checkpoint_reload` `reload_mode=keep` | stop + restart on the same checkpoint | `rows` unchanged, `files_ingested_twice = 0` | 1–2 min |
 | 9 | `02` `reload_mode=reset_checkpoint_only` | checkpoint deleted, table kept | `rows` doubled, `files_ingested_twice` = all ~990 files | 4–6 min |
-| 10 | `02` `reload_mode=full_reload` (`table_reset=truncate`) | truncate + delete checkpoint & schema, re-ingest (with evolution restarts) | `rows` back to ≈ 770 000, `files_ingested_twice = 0`; `DESCRIBE HISTORY` shows `TRUNCATE` then `STREAMING UPDATE`s | 5–8 min |
+| 10 | `02` `reload_mode=full_reload` (`table_reset=truncate`) | truncate + delete checkpoint & schema, re-ingest (with evolution restarts) | `rows` back to the source count, `files_ingested_twice = 0`; `DESCRIBE HISTORY` shows `TRUNCATE` then `STREAMING UPDATE`s | 5–8 min |
 | 11 | optional: `02` `reload_mode=backfill` | full directory listing instead of incremental | nothing new ingested, `files_ingested_twice` unchanged | 1–2 min |
 | 12 | optional: set `RUN_MERGE_DEMO = True` in the last cell of `02` | `foreachBatch` sink with `txnAppId`/`txnVersion` + insert-only MERGE into `orders_autoloader_merge` | `duplicate row_keys: 0`; deleting only `_checkpoints/…/orders_autoloader_merge` and re-running does not double the table | 5–8 min |
 | 13 | `03_eventhub_producer` — fill `eventhub_namespace`, `eventhub_name`; `events_total=5000` | 5 000 JSON envelopes (~1 % exact duplicates) | `DONE sent=5000 failed=0` | 2 min |
@@ -147,7 +146,7 @@ are easier to understand one wave at a time. To start over: `00` with `reset_lan
 ## "Done" criteria
 
 - [ ] `landing/retail_org/orders/` contains ≈ 990 files in 5 wave folders (verification cell in `00`).
-- [ ] `ochube_bronze.orders_autoloader` has ≈ 770 000 rows, ≈ 990 distinct `source_file`, columns
+- [ ] `ochube_bronze.orders_autoloader` has the expected source row count and distinct `source_file` count, columns
       `Invoice`, `Price`, `Customer_ID`, `ingest_batch` added by evolution, `_rescued_data` non-null only for wave-5 rows.
 - [ ] `ochube_bronze.orders_autoloader_rescue` keeps the wave-1 (OLD) schema; `_rescued_data` holds
       `Invoice` / `Price` / `Customer ID` for waves 3–5 and `ingest_batch` for waves 4–5.

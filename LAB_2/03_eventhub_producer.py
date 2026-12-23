@@ -57,6 +57,8 @@ events_per_second = float(dbutils.widgets.get("events_per_second"))
 batch_size = int(dbutils.widgets.get("batch_size"))
 duration_sec = int(dbutils.widgets.get("duration_sec"))
 seed = int(dbutils.widgets.get("seed"))
+if events_total < 0 or batch_size <= 0 or events_per_second < 0 or duration_sec < 0:
+    raise ValueError("events_total, events_per_second and duration_sec must be non-negative; batch_size must be positive")
 
 PRODUCER_ID = "ochube-lab2"
 SCHEMA_VERSION = 1
@@ -205,14 +207,13 @@ def wikipedia_events() -> Iterator[dict]:
 # MAGIC
 # MAGIC * `create_batch()` packs events up to the 1 MB hub limit; `partition_key` keeps all events of one order on
 # MAGIC   the same partition, which preserves per-order ordering for the consumer.
-# MAGIC * The SDK retries transient failures itself; a batch that still fails is logged and skipped so a
-# MAGIC   throttling burst does not kill a long run.
+# MAGIC * The SDK retries transient failures; a failed send stops the run instead of silently losing events.
 # MAGIC * Rate limiting is a simple sleep between batches.
 
 # COMMAND ----------
 
 from azure.eventhub import EventData, EventHubProducerClient
-from azure.eventhub.exceptions import EventHubError
+from collections import defaultdict
 
 producer = EventHubProducerClient.from_connection_string(
     conn_str, eventhub_name=None if entity_path else eventhub_name
@@ -225,6 +226,38 @@ sent = failed = batches = 0
 started = time.monotonic()
 by_type: dict[str, int] = {}
 
+
+def send_events(client, events, source_name):
+    """Send per-key batches and return the number of successfully sent events."""
+    groups = defaultdict(list)
+    for event in events:
+        key = event["payload"].get("order_id" if source_name == "synthetic" else "wiki")
+        groups[key].append(event)
+
+    sent_count = 0
+    for key, group in groups.items():
+        batch = client.create_batch(partition_key=key)
+        batch_count = 0
+        for event in group:
+            data = EventData(json.dumps(event, separators=(",", ":")))
+            data.content_type = "application/json"
+            data.properties = {"event_type": event["event_type"], "source": event["source"]}
+            try:
+                batch.add(data)
+            except ValueError:
+                if batch_count == 0:
+                    raise ValueError("An event exceeds the Event Hub batch size")
+                client.send_batch(batch)
+                sent_count += batch_count
+                batch = client.create_batch(partition_key=key)
+                batch_count = 0
+                batch.add(data)
+            batch_count += 1
+        if batch_count:
+            client.send_batch(batch)
+            sent_count += batch_count
+    return sent_count
+
 try:
     with producer:
         while sent < events_total:
@@ -232,29 +265,11 @@ try:
                 print("duration reached")
                 break
 
-            # Synthetic events of one order share a partition key; Wikipedia events share it per wiki.
             batch_events = [next(events_iter) for _ in range(min(batch_size, events_total - sent))]
-            pk = batch_events[0]["payload"].get("order_id") if source == "synthetic" else batch_events[0]["payload"].get("wiki")
-            batch = producer.create_batch(partition_key=pk)
+            sent += send_events(producer, batch_events, source)
+            batches += 1
             for evt in batch_events:
-                data = EventData(json.dumps(evt, separators=(",", ":")))
-                data.content_type = "application/json"
-                data.properties = {"event_type": evt["event_type"], "source": evt["source"]}
-                try:
-                    batch.add(data)
-                except ValueError:  # batch full -> flush and start a new one
-                    producer.send_batch(batch)
-                    batch = producer.create_batch(partition_key=pk)
-                    batch.add(data)
-            try:
-                producer.send_batch(batch)
-                sent += len(batch_events)
-                batches += 1
-                for evt in batch_events:
-                    by_type[evt["event_type"]] = by_type.get(evt["event_type"], 0) + 1
-            except EventHubError as err:
-                failed += len(batch_events)
-                print(f"batch failed: {err}")
+                by_type[evt["event_type"]] = by_type.get(evt["event_type"], 0) + 1
 
             if batches % 10 == 0:
                 elapsed = time.monotonic() - started

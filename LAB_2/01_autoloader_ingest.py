@@ -239,11 +239,9 @@ def is_schema_evolution_failure(err: Exception) -> bool:
 
 def run_until_done(start_query, max_restarts: int = 5):
     """start_query() -> StreamingQuery. Restarts the query on schema-evolution failures."""
-    last_query = None
     for attempt in range(1, max_restarts + 1):
-        query = start_query()
-        last_query = query
         try:
+            query = start_query()
             if trigger_mode in ("availableNow", "once"):
                 query.awaitTermination()
             else:
@@ -256,7 +254,7 @@ def run_until_done(start_query, max_restarts: int = 5):
                 print(f"[attempt {attempt}] schema evolved -> restarting query. Cause: {str(err).splitlines()[0][:200]}")
                 continue
             raise
-    return last_query
+    raise RuntimeError(f"Stream did not complete after {max_restarts} schema evolution attempts")
 
 # COMMAND ----------
 
