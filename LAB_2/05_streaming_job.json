@@ -1,0 +1,78 @@
+{
+  "name": "lab2_ochube_bronze_streaming",
+  "description": "LAB 2: scheduled incremental ingestion (Auto Loader + Event Hub) with Trigger.AvailableNow on serverless job compute. Each run drains the backlog and releases the compute -> no 24/7 cluster cost.",
+  "tags": {
+    "lab": "lab2",
+    "owner": "ochube",
+    "layer": "bronze"
+  },
+  "schedule": {
+    "quartz_cron_expression": "0 0/30 * * * ?",
+    "timezone_id": "Europe/Kiev",
+    "pause_status": "UNPAUSED"
+  },
+  "max_concurrent_runs": 1,
+  "timeout_seconds": 1500,
+  "queue": {
+    "enabled": true
+  },
+  "email_notifications": {
+    "on_failure": [
+      "ochube@softserve.academy"
+    ],
+    "no_alert_for_skipped_runs": true
+  },
+  "tasks": [
+    {
+      "task_key": "autoloader_bronze_orders",
+      "description": "Auto Loader: landing/retail_org/orders -> ochube_bronze.orders_autoloader (availableNow)",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_2/01_autoloader_ingest",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "dbr_retraining_ua6028_1",
+          "bronze_schema": "ochube_bronze",
+          "table": "orders_autoloader",
+          "base_path": "abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube",
+          "landing_path": "landing/retail_org/orders",
+          "file_format": "csv",
+          "trigger_mode": "availableNow",
+          "max_files_per_trigger": "200",
+          "run_rescue_demo": "false"
+        }
+      },
+      "timeout_seconds": 1200,
+      "max_retries": 2,
+      "min_retry_interval_millis": 30000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "eventhub_bronze_events",
+      "description": "Event Hub (Kafka protocol) -> ochube_bronze.events (availableNow)",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_2/04_eventhub_consumer",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "dbr_retraining_ua6028_1",
+          "bronze_schema": "ochube_bronze",
+          "table": "events",
+          "base_path": "abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube",
+          "secret_scope": "ochube-kv-scope",
+          "secret_key": "eventhub-connection-string",
+          "eventhub_namespace": "<cohort-namespace>",
+          "eventhub_name": "<cohort-eventhub>",
+          "consumer_group": "$Default",
+          "starting_offsets": "earliest",
+          "trigger_mode": "availableNow",
+          "max_offsets_per_trigger": "20000",
+          "dedupe": "true"
+        }
+      },
+      "timeout_seconds": 1200,
+      "max_retries": 2,
+      "min_retry_interval_millis": 30000,
+      "retry_on_timeout": false
+    }
+  ],
+  "performance_target": "STANDARD"
+}
