@@ -1,0 +1,132 @@
+{
+  "name": "lab3_ochube_silver_pipeline",
+  "description": "LAB 3: bronze -> silver MERGE pipeline, SCD1/SCD2 customers, data-quality expectations and table maintenance. Runs after the Lab 2 bronze job; serverless job compute (no cluster definition).",
+  "tags": {
+    "lab": "lab3",
+    "owner": "ochube",
+    "layer": "silver"
+  },
+  "schedule": {
+    "quartz_cron_expression": "0 15 * * * ?",
+    "timezone_id": "Europe/Kiev",
+    "pause_status": "UNPAUSED"
+  },
+  "max_concurrent_runs": 1,
+  "timeout_seconds": 3000,
+  "queue": {
+    "enabled": true
+  },
+  "email_notifications": {
+    "on_failure": [
+      "ochube@softserve.academy"
+    ],
+    "no_alert_for_skipped_runs": true
+  },
+  "tasks": [
+    {
+      "task_key": "silver_design",
+      "description": "Create/upgrade silver DDL and constraints (idempotent)",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_3/01_silver_design",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "dbr_retraining_ua6028_1",
+          "base_path": "abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube",
+          "run_demo": "false"
+        }
+      },
+      "timeout_seconds": 600,
+      "max_retries": 1
+    },
+    {
+      "task_key": "silver_merge_orders_events",
+      "description": "Incremental MERGE bronze -> silver.orders / silver.order_events (stream mode, availableNow)",
+      "depends_on": [
+        {
+          "task_key": "silver_design"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_3/02_silver_merge_pipeline",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "mode": "stream",
+          "pipelines": "orders,order_events",
+          "force_reprocess": "false",
+          "run_twice": "false"
+        }
+      },
+      "timeout_seconds": 1500,
+      "max_retries": 2,
+      "min_retry_interval_millis": 60000
+    },
+    {
+      "task_key": "scd_customers",
+      "description": "SCD1 silver.customers + SCD2 silver.dim_customers from bronze.customers",
+      "depends_on": [
+        {
+          "task_key": "silver_design"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_3/03_scd_merge",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "load_from_bronze": "true",
+          "run_test_scenario": "false",
+          "drop_test_tables": "true"
+        }
+      },
+      "timeout_seconds": 900,
+      "max_retries": 1
+    },
+    {
+      "task_key": "data_quality",
+      "description": "Row-level quarantine + table-level expectations -> gold.dq_metrics; fails the run on 'fail' severity",
+      "depends_on": [
+        {
+          "task_key": "silver_merge_orders_events"
+        },
+        {
+          "task_key": "scd_customers"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_3/05_data_quality",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "freshness_hours": "48",
+          "min_rows": "1000",
+          "fail_on_error": "true",
+          "write_quarantine": "true"
+        }
+      },
+      "timeout_seconds": 900,
+      "max_retries": 0
+    },
+    {
+      "task_key": "table_maintenance",
+      "description": "OPTIMIZE + ANALYZE every run; VACUUM dry-run only here (clone this job weekly with run_vacuum=execute, or enable predictive optimization)",
+      "depends_on": [
+        {
+          "task_key": "data_quality"
+        }
+      ],
+      "run_if": "ALL_DONE",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_3/06_table_maintenance",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "table": "orders",
+          "vacuum_retention_hours": "168",
+          "run_vacuum": "dry_run",
+          "run_layout_demo": "false",
+          "drop_demo_tables": "true"
+        }
+      },
+      "timeout_seconds": 900,
+      "max_retries": 0
+    }
+  ],
+  "performance_target": "STANDARD"
+}
