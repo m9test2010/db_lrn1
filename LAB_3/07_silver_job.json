@@ -1,0 +1,14 @@
+{
+  "name": "lab3_ochube_silver_pipeline",
+  "description": "Lab 3 UCI bronze to silver snapshot, SCD and quality checks",
+  "schedule": {"quartz_cron_expression": "0 15 * * * ?", "timezone_id": "Europe/Kiev", "pause_status": "PAUSED"},
+  "max_concurrent_runs": 1,
+  "git_source": {"git_url": "https://github.com/m9test2010/db_lrn1.git", "git_provider": "gitHub", "git_branch": "lab3"},
+  "tasks": [
+    {"task_key": "silver_merge", "notebook_task": {"notebook_path": "LAB_3/02_silver_merge_pipeline", "source": "GIT"}},
+    {"task_key": "scd", "depends_on": [{"task_key": "silver_merge"}], "notebook_task": {"notebook_path": "LAB_3/03_scd_merge", "source": "GIT"}},
+    {"task_key": "quality", "depends_on": [{"task_key": "scd"}], "notebook_task": {"notebook_path": "LAB_3/05_data_quality", "source": "GIT"}},
+    {"task_key": "maintenance", "depends_on": [{"task_key": "quality"}], "notebook_task": {"notebook_path": "LAB_3/06_table_maintenance", "source": "GIT", "base_parameters": {"vacuum_mode": "dry_run"}}}
+  ],
+  "performance_target": "STANDARD"
+}
