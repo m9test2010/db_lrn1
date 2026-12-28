@@ -8,27 +8,53 @@ Lab 2 adds two bronze ingestion paths:
 
 | Path | Source | Target | Notebook |
 |------|--------|--------|----------|
-| files | ≈ 990 small daily CSV files (UCI *Online Retail*) in `landing/retail_org/orders/` | `ochube_bronze.orders_autoloader` (+ `_rescue` variant) | `01_autoloader_ingest` |
-| events | cohort Azure Event Hub (Kafka endpoint) | `ochube_bronze.events` | `04_eventhub_consumer` |
+| files | 1,003 daily CSV files (UCI *Online Retail*) in `landing/retail_org/orders/` | `ochube_bronze.orders_autoloader_full` and `orders_autoloader_rescue_full` | `01_autoloader_ingest` |
+| events | `ochube-telemetry` Azure Event Hub (Kafka endpoint) | `ochube_bronze.events` | `04_eventhub_consumer` |
 
 All notebooks are plain `.py` sources in Databricks notebook format (`# COMMAND ----------`, `# MAGIC %md`).
 Clone the repo as a Git folder (*Workspace → Users → ochube@softserve.academy → Create → Git folder*, branch `lab2`)
 — the notebooks then live under `/Workspace/Users/ochube@softserve.academy/db_lrn1/LAB_2/`. Every notebook starts
-with `%run ./config` and is parameterised through widgets whose defaults come from `config.py`; only the Event Hub
-namespace / name (and the secret scope, once it exists) must be filled in.
+with `%run ./config` and is parameterised through widgets. The notebook defaults in `config.py` may differ from the
+values used for the completed run below, so pass the explicit widget values when reproducing it.
+
+## Verified run
+
+| Wave | Files | Rows | Observed result |
+|------|------:|-----:|-----------------|
+| `wave_01` | 206 | 209,029 | Initial inferred schema |
+| `wave_02` | 210 | 222,644 | Incremental load with the existing schema |
+| `wave_03` | 214 | 217,062 | `Invoice`, `Price`, and `Customer_ID` added after the stream was restarted |
+| `wave_04` | 282 | 308,399 | `ingest_batch` added after the stream was restarted |
+| `wave_05` | 91 | 110,236 | 29,856 rows with non-null `_rescued_data` in the main table |
+| **Total** | **1,003** | **1,067,370** | |
+
+The rescue-mode table retained the original schema and rescued new fields from waves 3–5. A `keep` checkpoint
+restart left 1,067,370 rows, 1,003 files and zero files detected as re-ingested. `availableNow` processed the
+waves in multiple batches; a later `once` run with no backlog completed with zero input rows. The empty-backlog
+`once` run does not compare rate limits under load.
+
+The synthetic producer sent 100 events to `evh-ua6028/ochube-telemetry`; the consumer wrote 100 events to
+`ochube_bronze.events`. A repeat with the same checkpoint retained 100 rows and zero duplicate event IDs. No
+duplicate events were observed in that small sample, so this run does not demonstrate dropping a duplicate.
+The Event Hub has one partition and one-hour retention; unread events can expire during longer interruptions.
+The consumer currently sets `failOnDataLoss=false`, so it may continue after expired offsets with data loss.
+
+The job `lab2_ochube_bronze_streaming` ran successfully once manually. Its 30-minute schedule is **paused**;
+no automatic scheduled execution has been demonstrated. Review expected compute costs and retention before
+enabling it. Evidence is in [`screenshots/`](screenshots/), including the [Auto Loader HTML export](screenshots/25_autoloader_all_waves.html).
 
 ## Workspace & configuration
 
 | Item | Value | Where it is used |
 |------|-------|------------------|
 | Workspace | https://adb-7405608636763979.19.azuredatabricks.net/ | — |
-| User / Git folder | `ochube@softserve.academy`, `/Workspace/Users/ochube@softserve.academy/db_lrn1` | `05_streaming_job.json` notebook paths, failure e-mail |
+| User / Git folder | `ochube@softserve.academy`, `/Workspace/Users/ochube@softserve.academy/db_lrn1` | interactive notebooks; job failure e-mail |
 | Catalog | `dbr_retraining_ua6028_1` | `CATALOG` in `config.py`, widget `catalog` |
-| Schemas | `ochube_bronze` / `ochube_silver` / `ochube_gold` — **do not exist yet**; `01`, `02`, `04` call `ensure_schema()` (`CREATE SCHEMA IF NOT EXISTS … MANAGED LOCATION <base>/<schema>`, falls back to the catalog default storage) | `config.py` |
+| Schemas | `ochube_bronze` / `ochube_silver` / `ochube_gold`; `01`, `02`, `04` call `ensure_schema()` (`CREATE SCHEMA IF NOT EXISTS … MANAGED LOCATION <base>/<schema>`, falls back to the catalog default storage) | `config.py` |
 | Storage base | `abfss://unity-catalog@datalakeua6028dbx1.dfs.core.windows.net/ochube/` under external location `dbr_retraining_ua6028_dl_1` (group `ua-6028-databricks`: READ/WRITE FILES, CREATE EXTERNAL TABLE, CREATE MANAGED STORAGE) | `BASE_PATH` in `config.py`, widget `base_path` |
 | Scratch volume | UC managed volume `dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch` = `/Volumes/dbr_retraining_ua6028_1/ochube_bronze/lab2_scratch` — POSIX path for `pandas`/`open()` **and** a valid `dbutils.fs` path; created on demand by `ensure_volume()` (needs `CREATE VOLUME` on the schema — the schema owner has it). Holds downloads, the parquet cache and the per-wave staging folder; bytes land under the schema's managed location, i.e. in our storage base | `config.py`, `00` |
 | Compute | serverless for notebooks and the job | `05_streaming_job.json` has no cluster spec; `04` tolerates non-settable Spark confs |
-| Secrets / Event Hub | scope `ochube-kv-scope`, key `eventhub-connection-string`, namespace + hub name — **not yet known in the new workspace**; widgets, `get_secret()` raises a readable error listing the visible scopes | `03`, `04`, `05` placeholders `<cohort-namespace>` / `<cohort-eventhub>` |
+| Secrets / Event Hub | namespace `evh-ua6028`, hub `ochube-telemetry`; scope `ochube-lab2`, separate keys `eventhub-send-connection-string` and `eventhub-listen-connection-string` | Set widgets for `03`/`04`; `05` passes the Listen key explicitly |
 
 **Renaming again = edit `LAB_2/config.py` only** (`CATALOG`, `BASE_PATH`, `USER_EMAIL`, `SECRET_SCOPE`), plus the
 literal values in `05_streaming_job.json` (jobs cannot `%run` a config, they pass `base_parameters`).
@@ -40,7 +66,7 @@ before any download.
 ```
 LAB_2/
 ├── config.py                  shared constants (catalog, storage base, scratch volume, user, secret scope) + ensure_schema / ensure_volume / check_storage / get_secret
-├── 00_generate_files.py       storage smoke test, UCI Online Retail -> ~990 daily CSV files in 5 waves (schema changes in waves 3-5); pandas + dbutils.fs only
+├── 00_generate_files.py       storage smoke test, UCI Online Retail -> 1,003 daily CSV files in 5 waves (schema changes in waves 3-5); pandas + dbutils.fs only
 ├── 01_autoloader_ingest.py    Auto Loader -> bronze, addNewColumns + rescue, triggers, stats
 ├── 02_checkpoint_reload.py    keep / reset checkpoint / full reload / backfill + idempotent foreachBatch sink
 ├── 03_eventhub_producer.py    azure-eventhub SDK producer (synthetic orders or Wikipedia SSE)
@@ -85,8 +111,8 @@ per source in the volume, and writes **one CSV per invoice day** (days above `ro
 |------|-------------|----------------|-----------------------|---------|
 | `wave_01` | Online Retail 2010-12-01 … 2011-05-31 | OLD | baseline; schema inferred: `Quantity INT`, `UnitPrice DOUBLE`, `CustomerID INT`, `InvoiceDate TIMESTAMP` (hint) | 206 |
 | `wave_02` | Online Retail 2011-06-01 … 2011-10-31 | OLD | nothing new — plain incremental load | 210 |
-| `wave_03` | Online Retail II 2009-12-01 … 2010-05-31 | NEW | **renames** `InvoiceNo→Invoice`, `UnitPrice→Price`, `CustomerID→Customer ID` = 3 new columns (old ones NULL); `rescue` mode puts them into `_rescued_data` | ~220 |
-| `wave_04` | Online Retail II 2010-06-01 … 2010-12-09 | NEW + `ingest_batch` | **added column** `ingest_batch = "wave_04"` | ~230 |
+| `wave_03` | Online Retail II 2009-12-01 … 2010-05-31 | NEW | **renames** `InvoiceNo→Invoice`, `UnitPrice→Price`, `CustomerID→Customer ID` = 3 new columns (old ones NULL); `rescue` mode puts them into `_rescued_data` | 214 |
+| `wave_04` | Online Retail II 2010-06-01 … 2010-12-09 | NEW + `ingest_batch` | **added column** `ingest_batch = "wave_04"` | 282 |
 | `wave_05` | Online Retail 2011-11-01 … 2011-12-09 | NEW + `ingest_batch` | **bad types** derived from the real data: every 3rd file writes `Customer ID` as float text (`17850.0`), every 5th writes `Quantity ≥ 1000` with a thousands separator (`"1,200"`) → `_rescued_data` | 91 |
 
 Total is approximately 1.07 million rows across both full datasets; exact file and row counts are printed by `00`.
@@ -102,10 +128,9 @@ silver layer (Lab 3) to deal with.
 1. You are a member of `ua-6028-databricks`: `USE CATALOG dbr_retraining_ua6028_1` works and the smoke test in `00`
    can create a folder under the storage base (external location `dbr_retraining_ua6028_dl_1`). `00` also needs
    `CREATE VOLUME` on `ochube_bronze` for the scratch volume (you own the schema, so you have it).
-2. Secret scope `ochube-kv-scope` with key `eventhub-connection-string` (namespace- or hub-level SAS string with
-   *Send* + *Listen*). Not yet created in the new workspace — until then `03`/`04` stop with a readable error
-   from `get_secret()`. Check with `dbutils.secrets.listScopes()` / `dbutils.secrets.list("ochube-kv-scope")`.
-3. Cohort Event Hub namespace and hub name (widgets `eventhub_namespace`, `eventhub_name`; placeholders in `05`).
+2. For `03`, set `secret_scope=ochube-lab2` and `secret_key=eventhub-send-connection-string`. For `04`, use
+   the same scope and `secret_key=eventhub-listen-connection-string`. Never put secret values in the repository.
+3. Set `eventhub_namespace=evh-ua6028` and `eventhub_name=ochube-telemetry` in `03`/`04`; `05` already passes them.
 4. Compute: **serverless** (notebooks and job). Everything in `00`–`04` uses only serverless-available APIs
    (`spark`, `dbutils.fs/secrets/widgets`, `%pip`, `%run`, Structured Streaming with `availableNow`);
    `04` only *tries* to set the state-store confs and prints a note when the platform manages them. The optional
@@ -123,42 +148,41 @@ also pays for the `%pip install`).
 |---|-------------------|--------------|--------|------|
 | 0 | `00_generate_files` — run the first cells up to the **Parameters** cell | `%pip install openpyxl`, `%run ./config`, `check_storage()`, `ensure_volume()` | `[config] storage OK: abfss://unity-catalog@…/ochube` + listing, then `[config] scratch volume dbr_retraining_ua6028_1.ochube_bronze.lab2_scratch -> /Volumes/…` — if either raises, fix the grants first | 1 min |
 | 1 | `00_generate_files` — `wave=1`, everything else default (`rows_per_file=1500`). First run only: the source is downloaded and cached in the volume | UCI Excel → volume → parquet cache; files staged in the volume and copied to `wave_01/` | verification cell lists the files and shows the OLD header | Several minutes on the first run; faster with the cache |
-| 2 | `01_autoloader_ingest` — defaults (`trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true`) | schema `ochube_bronze` created (`ensure_schema`), table `orders_autoloader` created; 3 micro-batches (100/100/~30 files); rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
-| 3 | `00` `wave=2` → `01` | +~200 files, no schema change | 2 more batches, `files` per wave = ~230 / ~200, no restart | 1 + 2 min |
+| 2 | `01_autoloader_ingest` — set `table=orders_autoloader_full`, `rescue_table=orders_autoloader_rescue_full`, `trigger_mode=availableNow`, `max_files_per_trigger=100`, `run_rescue_demo=true` | initial wave ingested in 3 batches, rescue table created with the same frozen schema | listener table shows 3 batches; `_rescued_data` all NULL; `printSchema` has 8 data columns + metadata | 3–5 min |
+| 3 | `00` `wave=2` → `01` | 210 more files, no schema change | files per wave = 206 / 210, no restart | 1 + 2 min |
 | 4 | `00` `wave=3` → `01` | first batch fails with `UnknownFieldException`, the notebook restarts the query once | columns `Invoice`, `Price`, `Customer_ID` appear; for waves 1–2 they are NULL, for wave 3 `InvoiceNo`/`UnitPrice`/`CustomerID` are NULL. Rescue table: `rescued_Invoice` = rows of wave 3 | 1 + 3 min |
 | 5 | `00` `wave=4` → `01` | one more restart, `ingest_batch` added | `ingest_batch_not_null` = rows of wave 4 only | 1 + 3 min |
 | 6 | `00` `wave=5` → `01` | no schema change; type mismatches rescued | `_rescued_data` non-null only in wave 5: `{"Customer ID":"17850.0",…}` in every 3rd file, `{"Quantity":"1,200",…}` for large quantities in every 5th file | 1 + 2 min |
 | 7 | optional: `01` `trigger_mode=processingTime`, `run_seconds=90` while `00` generates a wave (e.g. `reset_landing=false`, `wave=5` after deleting `wave_05/`) | continuous query, one batch per 10 s | progress JSON shows `numFilesOutstanding` dropping to 0, then empty batches | 2 min |
 | 8 | `02_checkpoint_reload` `reload_mode=keep` | stop + restart on the same checkpoint | `rows` unchanged, `files_ingested_twice = 0` | 1–2 min |
-| 9 | `02` `reload_mode=reset_checkpoint_only` | checkpoint deleted, table kept | `rows` doubled, `files_ingested_twice` = all ~990 files | 4–6 min |
+| 9 | optional demonstration on an isolated target: `02` `reload_mode=reset_checkpoint_only` | checkpoint deleted, table kept | existing files are appended again; do not run on the completed table | 4–6 min |
 | 10 | `02` `reload_mode=full_reload` (`table_reset=truncate`) | truncate + delete checkpoint & schema, re-ingest (with evolution restarts) | `rows` back to the source count, `files_ingested_twice = 0`; `DESCRIBE HISTORY` shows `TRUNCATE` then `STREAMING UPDATE`s | 5–8 min |
 | 11 | optional: `02` `reload_mode=backfill` | full directory listing instead of incremental | nothing new ingested, `files_ingested_twice` unchanged | 1–2 min |
 | 12 | optional: set `RUN_MERGE_DEMO = True` in the last cell of `02` | `foreachBatch` sink with `txnAppId`/`txnVersion` + insert-only MERGE into `orders_autoloader_merge` | `duplicate row_keys: 0`; deleting only `_checkpoints/…/orders_autoloader_merge` and re-running does not double the table | 5–8 min |
-| 13 | `03_eventhub_producer` — fill `eventhub_namespace`, `eventhub_name`; `events_total=5000` | 5 000 JSON envelopes (~1 % exact duplicates) | `DONE sent=5000 failed=0` | 2 min |
-| 14 | `04_eventhub_consumer` — same hub widgets, defaults (`availableNow`, `dedupe=true`) | Kafka-protocol read → `ochube_bronze.events`, `dropDuplicatesWithinWatermark` on `event_id`; on serverless the conf cell prints `note: … cannot be set on this compute` — expected | stats cell prints `stateOperators` with `numDroppedDuplicateRows ≈ 50`; result cell shows 0 duplicate `event_id` | 2–3 min |
+| 13 | `03_eventhub_producer` — use the Send key and hub widgets from prerequisites; `events_total=100` | 100 synthetic JSON envelopes | producer run succeeds | 2 min |
+| 14 | `04_eventhub_consumer` — use the Listen key and same hub widgets (`availableNow`, `dedupe=true`) | Kafka-protocol read → `ochube_bronze.events`, `dropDuplicatesWithinWatermark` on `event_id` | 100 events and 0 duplicate `event_id`; the small sample had no duplicate to drop | 2–3 min |
 | 15 | optional: `04` `trigger_mode=processingTime` + `03` running in a second tab | live micro-batches | `maxOffsetsBehindLatest` > 0 while the producer runs, then 0 | 2–3 min |
-| 16 | job from `05_streaming_job.json` (replace `<cohort-namespace>`, `<cohort-eventhub>`), *Run now* | both tasks on serverless job compute | run succeeds, nothing left running | 5–8 min |
+| 16 | job from `05_streaming_job.json`, *Run now* | both tasks on serverless job compute | run succeeds, nothing left running; schedule remains paused | 5–8 min |
 
 Shortcut: `00` with `wave=all` (≈ 6–8 min) and a single `01` run show everything at once, but the evolution steps
-are easier to understand one wave at a time. To start over: `00` with `reset_landing=true` and `wave=all`, then
-`02` with `full_reload`.
+are easier to understand one wave at a time. Re-generating a wave rewrites its source files; plan checkpoint and
+table recovery before doing so. `reset_landing` and `full_reload` remove data/state and must not be run casually.
 
 ## "Done" criteria
 
-- [ ] `landing/retail_org/orders/` contains ≈ 990 files in 5 wave folders (verification cell in `00`).
-- [ ] `ochube_bronze.orders_autoloader` has the expected source row count and distinct `source_file` count, columns
+- [x] `landing/retail_org/orders/` contains 1,003 files in 5 wave folders.
+- [x] `ochube_bronze.orders_autoloader_full` has the expected source row count and distinct `source_file` count, columns
       `Invoice`, `Price`, `Customer_ID`, `ingest_batch` added by evolution, `_rescued_data` non-null only for wave-5 rows.
-- [ ] `ochube_bronze.orders_autoloader_rescue` keeps the wave-1 (OLD) schema; `_rescued_data` holds
+- [x] `ochube_bronze.orders_autoloader_rescue_full` keeps the wave-1 (OLD) schema; `_rescued_data` holds
       `Invoice` / `Price` / `Customer ID` for waves 3–5 and `ingest_batch` for waves 4–5.
-- [ ] Listener table / `recentProgress` show rows and `triggerExecution` per batch; the per-`ingested_at`
+- [x] Listener table / `recentProgress` show rows and `triggerExecution` per batch; the per-`ingested_at`
       query shows files per batch.
-- [ ] `02` demonstrates: restart with checkpoint → no file ingested twice; checkpoint reset → every file twice;
-      full reload → clean table.
-- [ ] `ochube_bronze.events` receives producer events with `event_type`, `kafka_partition`, `kafka_offset`,
-      `enqueued_at`, `ingested_at`, `load_date`; invalid JSON rows are kept with `is_valid=false`;
-      `stateOperators` metrics show the dropped duplicates.
-- [ ] Job `lab2_ochube_bronze_streaming` exists, is scheduled every 30 min, finished at least one run, and
-      no compute is left running (serverless).
+- [x] `02` demonstrates restart with the existing checkpoint without re-ingesting known files. Destructive reset and
+      full-reload modes were not run against the completed tables.
+- [x] `ochube_bronze.events` receives producer events with `event_type`, `kafka_partition`, `kafka_offset`,
+      `enqueued_at`, `ingested_at`, and `load_date`; repeat with the existing checkpoint retained 100 rows and no duplicate IDs.
+- [ ] Job `lab2_ochube_bronze_streaming` exists and finished a manual run. The configured 30-minute schedule is paused;
+      a scheduled run remains to be demonstrated if required.
 
 ## Triggers
 
@@ -188,9 +212,8 @@ Settings in the definition:
 - `base_parameters` carry `catalog` and `base_path` explicitly (a job cannot `%run` `config.py` for its parameters —
   the notebooks still `%run` it for the helper functions).
 
-Notebook paths and the failure e-mail already point to `ochube@softserve.academy`; before creating the job replace
-`<cohort-namespace>` / `<cohort-eventhub>` in the base parameters of the `eventhub_bronze_events` task (or remove
-that task until the Event Hub is known).
+The job reads notebooks from the `lab2` Git branch and passes the tested target table and Event Hub settings.
+Its schedule is created paused. The event producer is not a task in this job; the job only consumes existing events.
 
 Create via CLI (Databricks CLI ≥ 0.2xx):
 
@@ -260,7 +283,7 @@ purpose in *file-notification* mode (lost notifications) and has no effect in li
 | Symptom | Cause / fix |
 |---------|-------------|
 | smoke test in `00` raises `Storage base … is not accessible` | you are not in `ua-6028-databricks`, or external location `dbr_retraining_ua6028_dl_1` does not cover `…/unity-catalog/ochube/` — check *Catalog → External Data → External Locations → Permissions* |
-| `03`/`04` raise `Secret 'eventhub-connection-string' in scope 'ochube-kv-scope' is not available` | the scope does not exist yet in the new workspace — create it (Key Vault-backed or Databricks-backed) and add the key, or change the `secret_scope`/`secret_key` widgets |
+| `03`/`04` report a missing secret | Set the `secret_scope` and `secret_key` widgets to the separate Send/Listen keys listed in prerequisites; notebook defaults differ from the verified configuration. |
 | `04` prints `note: spark.sql.shuffle.partitions cannot be set on this compute` | expected on serverless; state-store settings are platform-managed |
 | `ensure_schema` prints `MANAGED LOCATION not accepted` | the group lacks CREATE MANAGED STORAGE on the external location; schema is created in the catalog default storage — harmless for the lab |
 | `00` fails downloading from `archive.ics.uci.edu` | compute has no outbound internet; upload the two UCI zips manually into the volume folder `raw/online_retail/` (names `online_retail.zip`, `online_retail_ii.zip`, Catalog Explorer → Volumes → Upload) and rerun |
